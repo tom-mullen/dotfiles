@@ -273,6 +273,31 @@ class Local(unittest.TestCase):
         w.press("C-s", "A")
         self.see(lambda: w.sees("no remotes in"), "an error in a popup is not visible")
 
+    def test_the_width_that_the_user_sets_stays(self):
+        w = self.w
+        for name in ("one", "two"):
+            w.session(name, "cat")
+        w.start_agent("a-session-with-a-name-of-forty-letters-x")
+        w.attach("one")
+        self.see(lambda: "Recent" in w.sidebar()[0])
+        widths = lambda: set(w.tmux("list-panes", "-a", "-f", "#{==:#{@agents_role},sidebar}", "-F", "#{pane_width}").split())
+        self.see(lambda: widths() == {"36"})
+        pane = w.tmux("list-panes", "-t", "=one:", "-f", "#{==:#{@agents_role},sidebar}", "-F", "#{pane_id}")
+        w.tmux("resize-pane", "-t", pane, "-x", "56")
+        self.see(lambda: w.sees("a-session-with-a-name-of-forty-letters-x"), "the names do not use the new width")
+        self.see(lambda: widths() == {"56"}, "the other sidebars do not follow")
+        w.tmux("split-window", "-h", "-t", "=one:", "cat")
+        w.tmux("kill-pane", "-t", "=one:")
+        w.session("three", "cat")
+        w.tmux("switch-client", "-t", "=three")
+        self.see(lambda: w.current() == "three" and "Recent" in w.sidebar()[0])
+        time.sleep(3.5)
+        self.assertEqual(widths(), {"56"}, "a change of the layout changes the width")
+        w.tmux("resize-window", "-t", "=two:", "-x", "120")
+        w.tmux("switch-client", "-t", "=two")
+        time.sleep(4)
+        self.assertEqual(widths(), {"56"}, "a change of the window changes the width")
+
     def test_tabs_and_cursor(self):
         w = self.w
         w.session("home")
@@ -371,7 +396,7 @@ class Local(unittest.TestCase):
         self.see(lambda: re.search(r"漢.*\.\. +(now|\d+[mh]) *$", shown()), "a wide title has no age")
         self.assertTrue(w.sees("   wide ") and w.row("other"), w.screen())
 
-    def test_the_cursor_with_unread_agents(self):
+    def test_the_cursor_in_the_inbox(self):
         w = self.w
         w.height = 30
         w.session("home")
@@ -385,15 +410,15 @@ class Local(unittest.TestCase):
         for i, name in enumerate(("s20", "s21")):
             w.set_state(agents[name], "waiting", ago=(16 + i) * 3600, waitingFor="permission")
         w.attach("home")
-        self.see(lambda: w.sees("Unread 2"))
+        self.see(lambda: w.sees("Inbox 2"))
         w.press("F8")
         self.see(lambda: w.focus() == "sidebar")
         cursor = lambda: w.cursor()[3:6]
         self.see(lambda: cursor() == "s20")
         w.press("x")
-        self.see(lambda: w.sees("Unread 1") and cursor() == "s21", "x does not go to the next unread agent")
+        self.see(lambda: w.sees("Inbox 1") and cursor() == "s21", "x does not go to the next agent of the inbox")
         w.press("x")
-        self.see(lambda: not w.sees("Unread") and cursor(), "no cursor after the last unread agent")
+        self.see(lambda: not w.sees("Inbox") and cursor(), "no cursor after the last agent of the inbox")
         for _ in range(18):
             w.press("j")
         time.sleep(0.5)
@@ -401,9 +426,9 @@ class Local(unittest.TestCase):
         self.assertTrue(at)
         w.set_state(agents["s23"], "waiting", waitingFor="permission")
         self.see(lambda: w.sees("Need 1"))
-        self.see(lambda: cursor() == at, "a new unread agent moves the cursor out of view")
+        self.see(lambda: cursor() == at, "a new agent in the inbox moves the cursor out of view")
         w.press("C-k")
-        self.see(lambda: cursor() == "s23" and w.sees("Unread 1"), "C-k does not go to the top unread agent")
+        self.see(lambda: cursor() == "s23" and w.sees("Inbox 1"), "C-k does not go to the top of the inbox")
         self.assertEqual(w.focus(), "sidebar")
 
     def test_break_a_pane_into_a_session(self):
@@ -517,11 +542,8 @@ class Local(unittest.TestCase):
         self.see(lambda: w.sees("[home - main]"), "no branch in the status bar", 20)
         copied = lambda: (w.home / "clipboard").read_text()
         column = w.screen().split("\n")[0].index("alpha") + 2
-
-        def double_click():  # again if the computer was too slow for a double-click
-            w.click(column, 1), w.click(column, 1)
-            return wait(lambda: copied() == "alpha", 1.5)
-        self.see(double_click, "a double-click does not copy the word")
+        w.click(column, 1, times=2)
+        self.see(lambda: copied() == "alpha", "a double-click does not copy the word")
         w.press("q")
         time.sleep(0.5)
         w.press("C-s", "\\")

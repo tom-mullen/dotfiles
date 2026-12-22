@@ -60,7 +60,9 @@ ME = str(Path(__file__).absolute())
 LOCAL = "local"
 REMOTE_REFRESH = 3  # seconds between background polls of a remote
 STALE = 60  # after this many seconds, remote data is shown as offline
-SIDEBAR_WIDTH = 36
+SIDEBAR_WIDTH = 36  # until the user resizes it
+SIDEBAR_LEAST = 30
+WANTED_WIDTH = f"#{{?@agents_width,#{{@agents_width}},{SIDEBAR_WIDTH}}}"  # a tmux format
 SIDEBAR_MIN_WINDOW = 110  # a narrower window gets no sidebar
 OLD = 14 * 86400  # quiet agents older than this are folded in the sidebar
 UNREAD_WINDOW = 12 * 3600  # on first run, older finished turns count as read
@@ -598,7 +600,7 @@ AROUND = 10  # rows of the sidebar that are not the list
 ON_TABS = "tabs"  # the cursor value when it is on the tabs, above the list
 ROW_WIDTH = SIDEBAR_WIDTH - 1
 # The tabs: name, and the states it shows. "Recent" shows all agents of all
-# hosts by last change of state, and above them the ones not seen since then.
+# hosts by last change of state, and above them the ones that need the user.
 TABS = {"Recent": None, "Need": ("WAIT", "ASKS", "DONE"), "Busy": ("BUSY",), "Jobs": ("JOBS",), "All": None}
 
 
@@ -728,13 +730,13 @@ def next_agent(rows, offline, current):
     return next((r for r in waiting[at + 1:] + waiting[:max(at, 0)] if key_of(r) != current), None)
 
 
-def session_label(r, flat):
+def session_label(r, flat, width):
     """The name of the session as (name, host). flat: no host name is above it."""
     host = "@" + short_host(r["host"])[:8] if flat and r["host"] != LOCAL else ""
-    return short(r["session"], 27 - len(host)), host
+    return short(r["session"], width - 8 - len(host)), host
 
 
-def agent_lines(shown, rows, offline, current, cursor, flat=False):
+def agent_lines(shown, rows, offline, current, cursor, flat=False, width=ROW_WIDTH):
     """One line per session with its name. If the session has more than one
     agent, also in rows that are not shown, their titles are below the name."""
     count = collections.Counter((r["host"], r["session"]) for r in rows if r["id"])
@@ -747,7 +749,7 @@ def agent_lines(shown, rows, offline, current, cursor, flat=False):
         key = key_of(r)
         text = "".join(part for _, part in parts)
         symbol = SYMBOLS.get(r["state"], " ")
-        space, when = " " * (28 - cells(text)), f"{age(r['since']):>4}"
+        space, when = " " * (width - 7 - cells(text)), f"{age(r['since']):>4}"
         whole = CURSOR if key == cursor else HERE if key == current else GREY if r["host"] in offline else None
         if whole:
             segments = [(whole, f" {symbol} {text}{space}{when}")]
@@ -758,18 +760,18 @@ def agent_lines(shown, rows, offline, current, cursor, flat=False):
 
     for members in sessions.values():
         newest = max(members, key=lambda r: r["since"])
-        name, host = session_label(newest, flat)
+        name, host = session_label(newest, flat, width)
         heading = [(GREY if newest["host"] in offline else "1", name), (GREY, host)]
         if count[newest["host"], newest["session"]] == 1:
             add(newest, heading)
         else:
             lines.append(("session", key_of(newest), False, [("", "   "), *heading]))
             for r in sorted(members, key=position):
-                add(r, [("", "  " + cut(r["title"], 25))])
+                add(r, [("", "  " + cut(r["title"], width - 10))])
     return lines
 
 
-def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="All"):
+def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="All", width=ROW_WIDTH):
     """The scrolling part, as (kind, host or key, needs you, segments)."""
     def is_old(r):
         return (r["state"] in ("IDLE", "JOBS") and key_of(r) != current
@@ -788,18 +790,19 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
         chosen.sort(key=(lambda r: -r["since"]) if tab == "Recent" else
                     (lambda r: (order.index(r["host"]), position(r))))
         old = [r for r in chosen if tab == "Recent" and is_old(r)]
-        # As in a mail program: what ended or asked since the last look is on top.
-        unread = [r for r in chosen if tab == "Recent" and needs_you(r, offline) and r["since"] > r["read"]]
-        seen = [r for r in chosen if r not in unread and (show_old or r not in old)]
-        lines = agent_lines(seen, rows, offline, current, cursor, flat=True)
-        if unread:
-            top = agent_lines(unread, rows, offline, current, cursor, flat=True)
-            lines = [("blank", None, False, [("1", f"Unread {len(unread)}")]), *top, ("blank", None, False, []), *lines]
+        # Each agent that needs the user is on top: a question or a dialog until
+        # the answer, a finished turn until the user looks at it.
+        inbox = [r for r in chosen if tab == "Recent" and needs_you(r, offline)]
+        others = [r for r in chosen if r not in inbox and (show_old or r not in old)]
+        lines = agent_lines(others, rows, offline, current, cursor, flat=True, width=width)
+        if inbox:
+            top = agent_lines(inbox, rows, offline, current, cursor, flat=True, width=width)
+            lines = [("blank", None, False, [("1", f"Inbox {len(inbox)}")]), *top, ("blank", None, False, []), *lines]
         empty = ("No agents. C-n starts one." if not any(r["id"] for r in rows) else
                  {"Need": "Nothing needs you.", "Busy": "No agent is busy.", "Jobs": "No background jobs."}.get(tab, ""))
         lines = lines + ([fold(old)] if old else []) or [("blank", None, False, [(GREY, "  " + empty)])]
         # A host that was online today is on top: its agents can need the user.
-        down = [("host", h, False, [("1;35", cut(f"{h} OFFLINE" + (f" {age(at)}" if at else "") + ": click to connect", ROW_WIDTH))])
+        down = [("host", h, False, [("1;35", cut(f"{h} OFFLINE" + (f" {age(at)}" if at else "") + ": click to connect", width))])
                 for h, at in offline.items() if h in order]
         lately = [line for line in down if time.time() - offline[line[1]] < 86400]
         return lately + lines + [line for line in down if line not in lately]
@@ -815,22 +818,22 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
             note = f"OFFLINE, {age(seen_at)} old" if seen_at else "OFFLINE, no data"
         else:
             note = "+ new"
-        lines.append(("host", host, False, [("1", cut(head, 34 - len(note))),
-                                            ("1;35" if host in offline else GREY, note.rjust(ROW_WIDTH - len(cut(head, 34 - len(note)))))]))
+        lines.append(("host", host, False, [("1", cut(head, width - 1 - len(note))),
+                                            ("1;35" if host in offline else GREY, note.rjust(width - len(cut(head, width - 1 - len(note)))))]))
         if host in offline and time.time() - seen_at > 86400:
             continue
         old = [r for r in mine if is_old(r)]
-        lines += agent_lines([r for r in mine if show_old or r not in old], rows, offline, current, cursor)
+        lines += agent_lines([r for r in mine if show_old or r not in old], rows, offline, current, cursor, width=width)
         if old:
             lines.append(fold(old))
     return lines
 
 
-def tab_labels(rows, offline):
+def tab_labels(rows, offline, width=ROW_WIDTH):
     """(name, label, first column, last column) of each tab in the first row."""
     online = [r for r in rows if r["id"] and r["host"] not in offline]
     labels = {t: f"{t} {sum(r['state'] in states for r in online)}" if states else t for t, states in TABS.items()}
-    gap = 2 if sum(map(len, labels.values())) + 2 * (len(labels) - 1) <= ROW_WIDTH else 1
+    gap = 2 if sum(map(len, labels.values())) + 2 * (len(labels) - 1) <= width else 1
     column, out = 1, []
     for name, label in labels.items():
         out.append((name, label, column, column + len(label) - 1))
@@ -839,10 +842,10 @@ def tab_labels(rows, offline):
 
 
 def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_old=False, tab="All",
-                  lost=0, closing=None):
+                  lost=0, closing=None, width=ROW_WIDTH):
     """The complete screen as (kind, target, needs you, segments) per row, and
     the corrected scroll offset."""
-    lines = sidebar_list(rows, offline, current, cursor, show_old, tab)
+    lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width)
     if lost:
         lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
                  ("blank", None, False, []), *lines]
@@ -860,7 +863,7 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
                 [(GREY, f"{mark} {len(agents)} {where}")] + ([(GREY, ", "), (loud, f"{urgent} NEEDS YOU")] if urgent else []))
 
     head, at = [], 1
-    for name, label, first, last in tab_labels(rows, offline):
+    for name, label, first, last in tab_labels(rows, offline, width):
         attention = loud.replace(";7", "") if name == "Need" and urgent_states else ""
         selected = CURSOR if cursor == ON_TABS else HERE
         head += [("", " " * (first - at)), (selected if name == tab else attention, label)]
@@ -878,18 +881,18 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
         about = next_agent(rows, offline, current)
         kind, prefix, empty = "next", "Next: ", "Nothing else needs you."
         if offline:
-            empty = cut(f"Nothing else ({', '.join(offline)} offline)", ROW_WIDTH)
+            empty = cut(f"Nothing else ({', '.join(offline)} offline)", width)
     if about:
         text = detail_text(about)
-        wrapped = textwrap.wrap(text, ROW_WIDTH - 2) or [""]
-        detail = [f"{prefix}{short(place(about), 17)}  {about['state']}  {age(about['since'])}", "  " + wrapped[0],
-                  "  " + cut(" ".join(wrapped[1:]), ROW_WIDTH - 2)]
+        wrapped = textwrap.wrap(text, width - 2) or [""]
+        detail = [f"{prefix}{short(place(about), width - 18)}  {about['state']}  {age(about['since'])}", "  " + wrapped[0],
+                  "  " + cut(" ".join(wrapped[1:]), width - 2)]
     else:
         detail = [empty, "", ""]
     if closing and about:
         busy = "It is BUSY. " if about["state"] == "BUSY" else ""
         alone = sum((r["host"], r["session"]) == (about["host"], about["session"]) for r in rows if r["id"]) == 1
-        detail = [f"Close {short(place(about), 27) if alone else cut(about['title'], 27)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
+        detail = [f"Close {short(place(about), width - 8) if alone else cut(about['title'], width - 8)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
     frame += [(kind if about else "blank", cursor, False, [("1;31" if closing and i == 0 else "1" if i == 0 else "", text)]) for i, text in enumerate(detail)]
     gap = ("blank", None, False, [])
     frame += [gap, ("keys", None, False, [(GREY, "C-s ?  shortcuts")]), gap]
@@ -926,13 +929,14 @@ def ensure_sidebar(window):
         if pane:
             tmux("send-keys", "-t", pane, "C-r")
             return
-        width, _, zoomed = tmux("display-message", "-p", "-t", window,
-                                "#{window_width} #{window_zoomed_flag}").stdout.strip().partition(" ")
-        if not width:  # the window closed before its hook ran
+        info = tmux("display-message", "-p", "-t", window,
+                    f"#{{window_width}} #{{window_zoomed_flag}} {WANTED_WIDTH}").stdout.split()
+        if len(info) != 3:  # the window closed before its hook ran
             return
+        width, zoomed, wanted = info
         if int(width) < SIDEBAR_MIN_WINDOW or zoomed == "1":
             return
-        pane = tmux("split-window", "-dfhb", "-l", str(SIDEBAR_WIDTH), "-t", window, "-P", "-F", "#{pane_id}",
+        pane = tmux("split-window", "-dfhb", "-l", str(min(int(wanted), int(width) // 2)), "-t", window, "-P", "-F", "#{pane_id}",
                     shlex.join([ME, "sidebar-run"])).stdout.strip()
         if not pane:
             return
@@ -1001,7 +1005,7 @@ class Sidebar:
         self.rows, self.offline, self.top, self.show_old, self.tab = [], {}, 0, False, next(iter(TABS))
         self.current, self.cursor, self.focused, self.shown = None, None, False, False
         self.window = self.session = ""
-        self.fixed_for = self.view_time = self.drawn_size = None
+        self.layout = self.pane_width = self.view_time = self.drawn_size = None
         self.frame, self.drawn = [], []
         self.colors = terminal_colors()
         self.lost = 0
@@ -1038,17 +1042,15 @@ class Sidebar:
         """Return False when the sidebar is the only pane left in its window."""
         info = tmux("display-message", "-p", "-t", self.pane,
                     "#{window_panes} #{window_width} #{&&:#{window_active},#{session_attached}} #{pane_active} "
-                    "#{window_id} #{session_name}").stdout.split(maxsplit=5)
-        if len(info) != 6 or info[0] == "1":
+                    f"#{{window_id}} #{{window_zoomed_flag}} #{{pane_width}} {WANTED_WIDTH} "
+                    "#{session_name}").stdout.split(maxsplit=8)
+        if len(info) != 9 or info[0] == "1":
             return False
-        # Closing or resizing panes can change this width. Correct it once per
-        # layout, so that a manual resize stays.
-        if os.get_terminal_size().columns != SIDEBAR_WIDTH and self.fixed_for != info[:2]:
-            tmux("resize-pane", "-t", self.pane, "-x", str(SIDEBAR_WIDTH))
-        self.fixed_for = info[:2]
-        self.window, self.session = info[4], info[5].strip()
+        self.window, self.session = info[4], info[8].strip()
         before = (self.current, self.shown)
         self.shown = info[2] == "1"
+        if info[5] == "0":
+            self.fix_width([*info[:2], info[7]], int(info[6]), min(int(info[7]), int(info[1]) // 2))
         self.load()
         if self.shown or not self.rows:
             refresh_in_background()
@@ -1066,6 +1068,23 @@ class Sidebar:
             self.save()
         return True
 
+    def fix_width(self, layout, width, wanted):
+        """The user can resize the sidebar, and then all sidebars get that width.
+        A change of the layout or of the window also changes the width: undo that."""
+        if width == wanted:
+            pass
+        elif layout != self.layout:
+            tmux("resize-pane", "-t", self.pane, "-x", str(wanted))
+            width = wanted
+        elif self.shown and width == self.pane_width:  # the same as before: the user is ready
+            wanted = max(SIDEBAR_LEAST, min(width, int(layout[1]) // 2))
+            tmux("set-option", "-g", "@agents_width", str(wanted))
+            for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{@agents_role}").stdout.splitlines():
+                if line.endswith(" sidebar"):
+                    tmux("resize-pane", "-t", line.split(" ")[0], "-x", str(wanted))
+            layout, width = [*layout[:2], str(wanted)], wanted
+        self.layout, self.pane_width = layout, width
+
     def focus(self, focused):
         keys = self.keys()
         if not focused:
@@ -1079,7 +1098,7 @@ class Sidebar:
             self.wait_until = time.time() + 1
         if self.cursor in keys:
             at = keys.index(self.cursor)
-            if focused and self.focused and at != self.row:  # other rows moved, e.g. a new unread one
+            if focused and self.focused and at != self.row:  # other rows moved, e.g. a new one in the inbox
                 self.scroll_to(self.cursor)
             self.row = at
         self.focused = focused
@@ -1087,10 +1106,13 @@ class Sidebar:
     # -- view
 
     def lines(self):
-        return sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab)
+        return sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab, self.width())
 
     def keys(self):
         return [target for kind, target, _, _ in self.lines() if kind == "agent"]
+
+    def width(self):
+        return max(24, os.get_terminal_size().columns - 1)
 
     def space(self):
         return max(1, os.get_terminal_size().lines - AROUND)
@@ -1114,7 +1136,7 @@ class Sidebar:
         size = os.get_terminal_size()
         self.frame, self.top = sidebar_frame(self.rows, self.offline, size.lines, self.top,
                                              self.current, self.cursor, self.show_old, self.tab,
-                                             self.lost, self.closing)
+                                             self.lost, self.closing, self.width())
         out = []
         for kind, _, _, segments in self.frame:
             left, text = size.columns - 1, ""
@@ -1173,12 +1195,12 @@ class Sidebar:
             self.start(ME, "next")
         elif kind == "host" and target in self.offline:
             self.connect(target)
-        elif kind == "host" and column > ROW_WIDTH - 6:
+        elif kind == "host" and column > self.width() - 6:
             self.popup("new", target)
         elif kind in ("restore", "keys"):
             self.popup(kind)
         elif kind == "tabs":
-            for name, _, first, last in tab_labels(self.rows, self.offline):
+            for name, _, first, last in tab_labels(self.rows, self.offline, self.width()):
                 if first <= column <= last:
                     self.select_tab(name)
         elif kind == "fold":
@@ -1231,7 +1253,7 @@ class Sidebar:
                 self.activate(*self.frame[row][:2], column)
         elif key in ("j", "k", "\x1b[A", "\x1b[B"):
             self.move(1 if key in ("j", "\x1b[B") else -1)
-        elif key == "\x0b" and self.keys():  # C-k: the first agent, so the newest unread one
+        elif key == "\x0b" and self.keys():  # C-k: the first agent, so the top of the inbox
             self.cursor, self.row = self.keys()[0], 0
             self.scroll(-self.top)
         elif key == "\r" and self.cursor == ON_TABS:
@@ -1243,7 +1265,7 @@ class Sidebar:
             mark_read(on_agent, dismiss=True)
             alive = self.refresh()
             keys = self.keys()
-            if self.cursor == on_agent and on_agent in keys[row + 1:]:  # it left "Unread": stay there
+            if self.cursor == on_agent and on_agent in keys[row + 1:]:  # it left the inbox: stay there
                 self.cursor, self.row = keys[row], row
                 self.scroll_to(self.cursor)
             self.wait_until = 0  # the user removed the row, so the next key is for the next row
@@ -2023,7 +2045,7 @@ IN THE SIDEBAR
   x       dismiss, nothing to answer      n       new agent on its machine
   a       show or hide old agents         /       find
   o       helpers on its machine          q       hide the sidebar everywhere
-  C-k     to the top, the first unread agent
+  C-k     to the top of the inbox         S-Left S-Right  change the width
 
 MARKS
   ●  a dialog is open                     ?  it ended with a question to you

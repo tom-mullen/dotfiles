@@ -8,6 +8,7 @@ remote one. Nothing here touches the tmux, the agents or the hosts of the user.
 import importlib.machinery
 import importlib.util
 import atexit
+import contextlib
 import json
 import os
 import shutil
@@ -163,8 +164,9 @@ class World:
     @staticmethod
     def remove_old():
         for home in Path(tempfile.gettempdir()).glob("agents-test-*"):
-            if time.time() - home.stat().st_mtime > 3600:
-                shutil.rmtree(home, ignore_errors=True)
+            with contextlib.suppress(FileNotFoundError):  # another test removed it
+                if time.time() - home.stat().st_mtime > 3600:
+                    shutil.rmtree(home, ignore_errors=True)
 
     # ---- tmux
     def tmux(self, *args, server="in"):
@@ -197,8 +199,9 @@ class World:
     def type(self, text):
         self.tmux("send-keys", "-t", "screen", "-l", text, server="out")
 
-    def click(self, column, row, button=0):
-        self.type(f"\x1b[<{button};{column};{row}M" + (f"\x1b[<{button};{column};{row}m" if button < 64 else ""))
+    def click(self, column, row, button=0, times=1):
+        """times: all in one command, so that a slow computer still makes a double-click."""
+        self.type((f"\x1b[<{button};{column};{row}M" + (f"\x1b[<{button};{column};{row}m" if button < 64 else "")) * times)
 
     def current(self):
         """The session that the client shows."""

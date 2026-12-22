@@ -171,10 +171,19 @@ class Layout(Base):
                 for cursor in (None, m.key_of(r[1]), m.ON_TABS):
                     for tab in m.TABS:
                         for lost in (0, 3):
-                            frame, _ = m.sidebar_frame(r, offline, height, 5, m.key_of(r[4]), cursor, True, tab, lost)
-                            lines = text(frame)
-                            self.assertEqual(len(lines), height)
-                            self.assertLessEqual(max(map(len, lines)), m.ROW_WIDTH, lines)
+                            for width in (m.ROW_WIDTH, 60):
+                                frame, _ = m.sidebar_frame(r, offline, height, 5, m.key_of(r[4]), cursor, True, tab, lost, None, width)
+                                lines = text(frame)
+                                self.assertEqual(len(lines), height)
+                                self.assertLessEqual(max(map(len, lines)), width, lines)
+
+    def test_a_wider_sidebar_shows_more(self):
+        r = rows()
+        shown = lambda width: text(m.sidebar_list(r, {}, tab="Need", width=width))
+        title = lambda width: next(line for line in shown(width) if "Title of b" in line)
+        self.assertIn("..", title(35))
+        self.assertGreater(len(title(60).partition("..")[0]), len(title(35).partition("..")[0]) + 20)
+        self.assertTrue(all(len(line) == 60 for line in shown(60) if line[1:2] in m.SYMBOLS.values()))
 
     def test_rows_keep_their_order_when_a_state_changes(self):
         r = rows()
@@ -196,20 +205,19 @@ class Layout(Base):
             self.assertTrue(all(line.startswith(" ●   Title of") for line in shown[1:]), shown)
         self.assertNotIn("session", [line[0] for line in m.sidebar_list(r[2:], {}, tab="All")])
 
-    def test_unread_agents_are_on_top(self):
+    def test_the_inbox_is_on_top(self):
         r = rows()
-        r[1]["read"] = NOW  # seen, but not answered
+        r[1]["read"] = NOW  # seen, but not answered: it stays
         lines = m.sidebar_list(r, {}, tab="Recent")
         shown = [line.strip() for line in text(lines)]
         end = shown.index("")
-        self.assertEqual(shown[0], "Unread 2")
-        self.assertEqual({line[1] for line in lines[1:end] if line[0] == "agent"}, {m.key_of(r[2]), m.key_of(r[3])})
+        self.assertEqual(shown[0], "Inbox 3")
+        self.assertEqual({line[1] for line in lines[1:end] if line[0] == "agent"}, {m.key_of(r[i]) for i in (1, 2, 3)})
         keys = [line[1] for line in lines if line[0] == "agent"]
         self.assertEqual(len(keys), len(set(keys)), "an agent is shown two times")
-        self.assertIn(m.key_of(r[1]), [line[1] for line in lines[end:]])
         for one in r:
-            one["read"] = NOW
-        self.assertFalse(any("Unread" in line for line in text(m.sidebar_list(r, {}, tab="Recent"))))
+            one["state"] = "IDLE"
+        self.assertFalse(any("Inbox" in line for line in text(m.sidebar_list(r, {}, tab="Recent"))))
 
     def test_wide_characters_have_two_columns(self):
         r = rows()[:1]
@@ -221,7 +229,7 @@ class Layout(Base):
 
     def test_a_single_agent_has_only_the_session_name(self):
         r = rows()[3:4]
-        r[0]["read"] = NOW
+        r[0]["state"] = "IDLE"
         for here in (None, m.key_of(r[0])):
             line, = text(m.sidebar_list(r, {}, current=here, tab="Recent"))
             self.assertIn(r[0]["session"], line)
@@ -240,7 +248,7 @@ class Layout(Base):
         keys = lambda tab: [line[1] for line in m.sidebar_list(r, {}, tab=tab) if line[0] == "agent"]
         self.assertEqual(len(keys("Need")), 3)
         self.assertEqual(keys("Busy"), [m.key_of(r[4])])
-        self.assertEqual(keys("Recent")[:4], [m.key_of(r[i]) for i in (3, 2, 1, 4)])  # first the unread ones
+        self.assertEqual(keys("Recent")[:4], [m.key_of(r[i]) for i in (3, 2, 1, 4)])  # first the inbox
         many = [dict(r[i % 5], state=s) for i, s in enumerate(["WAIT"] * 12 + ["BUSY"] * 14 + ["JOBS"] * 13)]
         labels = m.tab_labels(many, {})
         self.assertLessEqual(labels[-1][3], m.ROW_WIDTH)

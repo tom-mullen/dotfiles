@@ -3,6 +3,7 @@
 
   agents pick            choose an agent or session and jump to it
   agents back            jump to the place before this one, local or remote
+  agents break           move this pane to a new session, local or remote
   agents new [HOST]      start an agent: machine and folder, then name
   agents restore [--all] reopen agents after a restart, or closed ones.
                          --all: all that the restart closed, without a list
@@ -24,6 +25,7 @@ Extra helpers: "name = remote command" lines in ~/.config/agents/actions.
 State comes from ~/.claude/sessions/<pid>.json, which Claude Code maintains.
 That file is internal to Claude Code, so an update can change its format.
 """
+import collections
 import contextlib
 import fcntl
 import hashlib
@@ -33,6 +35,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -41,6 +44,7 @@ import termios
 import textwrap
 import time
 import tty
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -129,6 +133,15 @@ def latest_client(*target):
 def key_client():
     """The client that a key binding or a popup belongs to, or ""."""
     return os.environ.get("AGENTS_CLIENT") or (latest_client() if os.environ.get("AGENTS_POPUP") else "")
+
+
+def client_info(client, form):
+    """A tmux format for a client. Not with "display-message -c CLIENT": that
+    can answer for the session that had the last activity, not for the client."""
+    if not client:
+        return tmux("display-message", "-p", form).stdout.strip()
+    lines = (line.split("\t", 1) for line in tmux("list-clients", "-F", "#{client_name}\t" + form).stdout.splitlines())
+    return next((value for name, value in lines if name == client), "")
 
 
 def say(client, text):
@@ -569,28 +582,106 @@ def table(show_all=False, client=""):
 # window. Only the visible sidebar polls. The others follow VIEW, so a switch
 # shows the same list at the same scroll position.
 #
-# Rows keep their place: the order is host, session, window, pane. A change of
-# state changes a tag, and never moves a row.
+# In the tab All, rows keep their place: the order is host, session, window, pane.
+# A change of state changes a mark, and never moves a row.
 
 TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
-SYMBOLS = {"WAIT": "!", "ASKS": "?", "DONE": "+", "BUSY": "~", "JOBS": "&"}
+SYMBOLS = {"WAIT": "●", "ASKS": "?", "DONE": "✓", "BUSY": "❯", "JOBS": "&"}
+# These do not fade: they must be easy to see while the user works in a pane.
+LOUD = {style for state in ("WAIT", "ASKS", "DONE") for style in (TAGS[state], TAGS[state].replace(";7", ""))}
 LEGEND = {"WAIT": "wait", "ASKS": "asks", "DONE": "done", "BUSY": "busy", "JOBS": "jobs"}
 # Rows and tabs use the same two styles: HERE is the agent and the tab that you
 # are on, CURSOR is where the keyboard is.
-GREY, HERE, CURSOR = "90", "1;30;42", "1;7"
+GREY, HERE, CURSOR = "2", "1;30;42", "1;7"
+OPACITY = 0.4  # of the sidebar without the focus, and of the other panes when it has the focus
+AROUND = 10  # rows of the sidebar that are not the list
 ON_TABS = "tabs"  # the cursor value when it is on the tabs, above the list
 ROW_WIDTH = SIDEBAR_WIDTH - 1
 # The tabs: name, and the states it shows. "Recent" shows all agents of all
-# hosts by last change of state, so a visit does not move a row there either.
+# hosts by last change of state, and above them the ones not seen since then.
 TABS = {"Recent": None, "Need": ("WAIT", "ASKS", "DONE"), "Busy": ("BUSY",), "Jobs": ("JOBS",), "All": None}
 
 
-def cut(text, width):
-    return text if len(text) <= width else text[:max(0, width - 2)] + ".."
+def terminal_colors():
+    """The colors of the theme: 0-255, "background" and "foreground"."""
+    ghostty = shutil.which("ghostty") or "/Applications/Ghostty.app/Contents/MacOS/ghostty"
+    try:
+        config = run([ghostty, "+show-config"], timeout=3).stdout
+    except OSError:
+        return {}
+    found = re.findall(r"^(?:palette = )?(\d+|background|foreground) ?= ?#([0-9a-f]{6})$", config, re.M)
+    colors = {name: tuple(bytes.fromhex(value)) for name, value in found}
+    if not {"background", "foreground", *map(str, range(16))} <= colors.keys():
+        return {}
+    # The standard values of the colors that the theme does not set.
+    levels = (0, 95, 135, 175, 215, 255)
+    cube = [(red, green, blue) for red in levels for green in levels for blue in levels]
+    greys = [(8 + 10 * i,) * 3 for i in range(24)]
+    return {**{str(i): color for i, color in enumerate(cube + greys, 16)}, **colors}
+
+
+def mix(color, colors, opacity=OPACITY):
+    """The color with this opacity on the background of the terminal."""
+    return tuple(round(b + (c - b) * opacity) for c, b in zip(color, colors["background"]))
+
+
+def fade_panes(window, sidebar, fade, colors):
+    """Fade the other panes of a window, or give them their colors back. tmux
+    then shows other values for the default color and the palette. Colors that
+    a program sets as RGB stay. The repair also removes a window-style that
+    the user set on this pane only. @agents_faded marks the panes to repair."""
+    listed = tmux("list-panes", "-t", window, "-F", "#{pane_id} #{@agents_faded}").stdout.splitlines()
+    for pane, marked in (line.split(" ", 1) for line in listed):
+        if pane == sidebar or bool(marked) == fade:
+            continue
+        value = lambda name: "#%02x%02x%02x" % mix(colors[name], colors)
+        options = {"@agents_faded": "1", "window-style": f"fg={value('foreground')}",
+                   "pane-colours": ",".join(value(str(i)) for i in range(256))} if fade else {
+                   "window-style": None, "pane-colours": None, "@agents_faded": None}
+        command = []
+        for name, setting in options.items():
+            command += ["set-option", *(["-p", "-t", pane, name, setting] if setting else ["-pu", "-t", pane, name]), ";"]
+        tmux(*command[:-1])
+
+
+def faded(style, colors):
+    """The style with OPACITY. Terminals have no opacity for text, so mix each
+    color with the background. Without the colors, use the faint style."""
+    codes = [code for code in style.split(";") if code]
+    if not colors:
+        return ";".join(["2", *codes])
+    front, back = colors["foreground"], None
+    for code in codes:
+        if re.fullmatch("3[0-7]", code):
+            front = colors[code[1]]
+        elif re.fullmatch("4[0-7]", code):
+            back = colors[code[1]]
+    if "7" in codes:
+        front, back = back or colors["background"], front
+    if GREY in codes:  # stay weaker than normal text
+        front = mix(front, colors, 0.65)
+    value = lambda color: ";".join(map(str, mix(color, colors)))
+    return ";".join([*(["1"] if "1" in codes else []), f"38;2;{value(front)}", *([f"48;2;{value(back)}"] if back else [])])
+
+
+def cells(text):
+    """The columns that the text needs: a CJK character or an emoji has two."""
+    return len(text) if text.isascii() else sum(
+        0 if unicodedata.category(c) in ("Mn", "Me") else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def cut(text, width, end=".."):
+    if cells(text) <= width:
+        return text
+    while text and cells(text) > width - len(end):
+        text = text[:-1]
+    return text + end
 
 
 def short(name, width):
     """Cut in the middle: names often differ only at the end, as with "-2"."""
+    if cells(name) > len(name):
+        return cut(name, width)
     return name if len(name) <= width else name[:width - 5] + ".." + name[-3:]
 
 
@@ -637,21 +728,46 @@ def next_agent(rows, offline, current):
     return next((r for r in waiting[at + 1:] + waiting[:max(at, 0)] if key_of(r) != current), None)
 
 
-def agent_line(r, offline, current, cursor, flat=False):
-    key = key_of(r)
-    symbol = SYMBOLS.get(r["state"], " ")
-    name = short(r["session"], 13)
-    if flat and r["host"] != LOCAL:  # no host header above this row
-        host = short_host(r["host"])[:8]
-        name = short(r["session"], 13 - len(host)) + "@" + host
-    rest = f"{name} {r['title']}"[:27]
-    when = f"{age(r['since']):>4}"
-    whole = CURSOR if key == cursor else HERE if key == current else GREY if r["host"] in offline else None
-    if whole:
-        mark = "*" if key == cursor else ">" if key == current else " "
-        return [(whole, f"{mark}{symbol} {rest:<27} {when}")]
-    return [("", " "), (TAGS.get(r["state"], ""), symbol), ("", " "), ("1" if symbol != " " else "", name),
-            ("", f"{rest[len(name):]:<{27 - len(name)}} "), (GREY, when)]
+def session_label(r, flat):
+    """The name of the session as (name, host). flat: no host name is above it."""
+    host = "@" + short_host(r["host"])[:8] if flat and r["host"] != LOCAL else ""
+    return short(r["session"], 27 - len(host)), host
+
+
+def agent_lines(shown, rows, offline, current, cursor, flat=False):
+    """One line per session with its name. If the session has more than one
+    agent, also in rows that are not shown, their titles are below the name."""
+    count = collections.Counter((r["host"], r["session"]) for r in rows if r["id"])
+    sessions = {}
+    for r in shown:
+        sessions.setdefault((r["host"], r["session"]), []).append(r)
+    lines = []
+
+    def add(r, parts):
+        key = key_of(r)
+        text = "".join(part for _, part in parts)
+        symbol = SYMBOLS.get(r["state"], " ")
+        space, when = " " * (28 - cells(text)), f"{age(r['since']):>4}"
+        whole = CURSOR if key == cursor else HERE if key == current else GREY if r["host"] in offline else None
+        if whole:
+            mark = "*" if key == cursor else " "
+            segments = [(whole, f"{mark}{symbol} {text}{space}{when}")]
+        else:
+            segments = [("", " "), (TAGS.get(r["state"], ""), symbol), ("", " "), *parts,
+                        ("", space), (GREY, when)]
+        lines.append(("agent", key, needs_you(r, offline), segments))
+
+    for members in sessions.values():
+        newest = max(members, key=lambda r: r["since"])
+        name, host = session_label(newest, flat)
+        heading = [(GREY if newest["host"] in offline else "1", name), (GREY, host)]
+        if count[newest["host"], newest["session"]] == 1:
+            add(newest, heading)
+        else:
+            lines.append(("session", key_of(newest), False, [("", "   "), *heading]))
+            for r in sorted(members, key=position):
+                add(r, [("", "  " + cut(r["title"], 25))])
+    return lines
 
 
 def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="All"):
@@ -673,8 +789,13 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
         chosen.sort(key=(lambda r: -r["since"]) if tab == "Recent" else
                     (lambda r: (order.index(r["host"]), position(r))))
         old = [r for r in chosen if tab == "Recent" and is_old(r)]
-        lines = [("agent", key_of(r), needs_you(r, offline), agent_line(r, offline, current, cursor, flat=True))
-                 for r in chosen if show_old or r not in old]
+        # As in a mail program: what ended or asked since the last look is on top.
+        unread = [r for r in chosen if tab == "Recent" and needs_you(r, offline) and r["since"] > r["read"]]
+        seen = [r for r in chosen if r not in unread and (show_old or r not in old)]
+        lines = agent_lines(seen, rows, offline, current, cursor, flat=True)
+        if unread:
+            top = agent_lines(unread, rows, offline, current, cursor, flat=True)
+            lines = [("blank", None, False, [("1", f"Unread {len(unread)}")]), *top, ("blank", None, False, []), *lines]
         empty = ("No agents. C-n starts one." if not any(r["id"] for r in rows) else
                  {"Need": "Nothing needs you.", "Busy": "No agent is busy.", "Jobs": "No background jobs."}.get(tab, ""))
         lines = lines + ([fold(old)] if old else []) or [("blank", None, False, [(GREY, "  " + empty)])]
@@ -700,9 +821,7 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
         if host in offline and time.time() - seen_at > 86400:
             continue
         old = [r for r in mine if is_old(r)]
-        for r in mine:
-            if show_old or r not in old:
-                lines.append(("agent", key_of(r), needs_you(r, offline), agent_line(r, offline, current, cursor)))
+        lines += agent_lines([r for r in mine if show_old or r not in old], rows, offline, current, cursor)
         if old:
             lines.append(fold(old))
     return lines
@@ -728,7 +847,7 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
     if lost:
         lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
                  ("blank", None, False, []), *lines]
-    space = max(1, height - 9)
+    space = max(1, height - AROUND)
     top = max(0, min(top, len(lines) - space))
     urgent_states = {r["state"] for r in rows if needs_you(r, offline)}
     loud = TAGS[min(urgent_states, key=ORDER.index, default="DONE")]
@@ -753,17 +872,14 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
     frame.append(overflow("v", lines[top + space:], "below"))
     if cursor == ON_TABS:
         about, kind, prefix, empty = None, "", "", f"Tab: {tab}"
-        helps = "h/l or arrows: change tab", "j or enter: to the list  esc back"
     elif cursor:
         about = next((r for r in rows if key_of(r) == cursor), None)
         kind, prefix, empty = "agent", "", ""
-        helps = "j/k move enter go esc back ? help", "r reply  d close  x dismiss  n new"
     else:
         about = next_agent(rows, offline, current)
         kind, prefix, empty = "next", "Next: ", "Nothing else needs you."
         if offline:
             empty = cut(f"Nothing else ({', '.join(offline)} offline)", ROW_WIDTH)
-        helps = "F8 focus  F9 next  C-s f next tab", "C-s: s find  Space back  n new"
     if about:
         text = detail_text(about)
         wrapped = textwrap.wrap(text, ROW_WIDTH - 2) or [""]
@@ -773,9 +889,11 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
         detail = [empty, "", ""]
     if closing and about:
         busy = "It is BUSY. " if about["state"] == "BUSY" else ""
-        detail = [f"Close {short(place(about), 27)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
+        alone = sum((r["host"], r["session"]) == (about["host"], about["session"]) for r in rows if r["id"]) == 1
+        detail = [f"Close {short(place(about), 27) if alone else cut(about['title'], 27)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
     frame += [(kind if about else "blank", cursor, False, [("1;31" if closing and i == 0 else "1" if i == 0 else "", text)]) for i, text in enumerate(detail)]
-    frame += [("blank", None, False, [(GREY, text)]) for text in helps]
+    gap = ("blank", None, False, [])
+    frame += [gap, ("keys", None, False, [(GREY, "C-s ?  shortcuts")]), gap]
     frame.append(("blank", None, False, [part for state, word in LEGEND.items()
                                          for part in ((TAGS[state], SYMBOLS[state]), ("", f" {word} "))]))
     return frame[:height], top
@@ -824,7 +942,9 @@ def ensure_sidebar(window):
 
 
 def toggle_sidebar(client):
-    window = tmux("display-message", "-p", *(["-c", client] if client else []), "#{window_id}").stdout.strip()
+    window = client_window(client)[0]
+    if not window:
+        return  # the client is gone
     pane, active = sidebar_pane(window)
     if not pane:
         tmux("set-option", "-g", "@agents_sidebar", "on")
@@ -884,6 +1004,7 @@ class Sidebar:
         self.window = self.session = ""
         self.fixed_for = self.view_time = self.drawn_size = None
         self.frame, self.drawn = [], []
+        self.colors = terminal_colors()
         self.lost = 0
         self.closing = None  # (key, agent id, time of the question)
         self.row = 0  # the place of the cursor in the list
@@ -939,6 +1060,7 @@ class Sidebar:
             sys.stdout.flush()
         self.current = find_current(self.rows, self.window, self.session)
         self.focus(info[3] == "1")
+        fade_panes(self.window, self.pane, self.focused and bool(self.colors), self.colors)
         if self.shown:
             if before != (self.current, True):
                 self.scroll_to(self.current)
@@ -957,7 +1079,10 @@ class Sidebar:
             self.cursor, self.closing = keys[min(self.row, len(keys) - 1)] if keys else ON_TABS, None
             self.wait_until = time.time() + 1
         if self.cursor in keys:
-            self.row = keys.index(self.cursor)
+            at = keys.index(self.cursor)
+            if focused and self.focused and at != self.row:  # other rows moved, e.g. a new unread one
+                self.scroll_to(self.cursor)
+            self.row = at
         self.focused = focused
 
     # -- view
@@ -969,13 +1094,17 @@ class Sidebar:
         return [target for kind, target, _, _ in self.lines() if kind == "agent"]
 
     def space(self):
-        return max(1, os.get_terminal_size().lines - 9)
+        return max(1, os.get_terminal_size().lines - AROUND)
 
     def scroll_to(self, key):
-        at = next((i + 2 * bool(self.lost) for i, line in enumerate(self.lines()) if line[0] == "agent" and line[1] == key), None)
+        lines = [None] * 2 * bool(self.lost) + self.lines()
+        at = next((i for i, line in enumerate(lines) if line and line[:2] == ("agent", key)), None)
         if at is not None:
-            # At the edge, show one line more: at the top it is the host name.
-            self.top = min(max(self.top, at - self.space() + 2), max(0, at - 1))
+            # At the bottom, show one line more. At the top, show the heading: the
+            # nearest line above that is not an agent, if there is space.
+            head = next((i for i in range(at - 1, -1, -1) if lines[i] and lines[i][0] != "agent"), 0)
+            head = head if at - head < min(4, self.space() - 1) else at - 1
+            self.top = max(0, min(max(self.top, at - self.space() + 2), head))
 
     def scroll(self, rows):
         self.top = max(0, min(self.top + rows, len(self.lines()) + 2 * bool(self.lost) - self.space()))
@@ -988,11 +1117,14 @@ class Sidebar:
                                              self.current, self.cursor, self.show_old, self.tab,
                                              self.lost, self.closing)
         out = []
-        for _, _, _, segments in self.frame:
+        for kind, _, _, segments in self.frame:
             left, text = size.columns - 1, ""
             for style, part in segments:
-                text += f"\x1b[0;{style or 0}m{part[:left]}"
-                left -= len(part[:left])
+                if not self.focused and (kind in ("blank", "host") or style not in LOUD):
+                    style = faded(style, self.colors)
+                part = cut(part, left, "")
+                text += f"\x1b[0;{style or 0}m{part}"
+                left -= cells(part)
             out.append(text)
         if size != self.drawn_size:
             self.drawn, self.drawn_size = [None] * len(out), size
@@ -1017,8 +1149,8 @@ class Sidebar:
                          start_new_session=True, env={**os.environ, "AGENTS_CLIENT": self.client()})
 
     def popup(self, *args):
-        client = self.client()
-        self.start("tmux", "display-popup", "-c", client, "-e", f"AGENTS_CLIENT={client}", "-w", "80%", "-h", "80%", "-E",
+        client, size = self.client(), "100%" if args == ("keys",) else "80%"
+        self.start("tmux", "display-popup", "-c", client, "-e", f"AGENTS_CLIENT={client}", "-w", size, "-h", size, "-E",
                    shlex.join([ME, *args]))
         self.quiet_until = time.time() + 0.6  # keys typed before it opens are not commands
 
@@ -1031,7 +1163,7 @@ class Sidebar:
         self.save()
 
     def activate(self, kind, target, column=0):
-        if kind == "agent" and target:
+        if kind in ("agent", "session") and target:
             host = target.partition("|")[0]
             if host in self.offline:
                 self.connect(host)
@@ -1044,8 +1176,8 @@ class Sidebar:
             self.connect(target)
         elif kind == "host" and column > ROW_WIDTH - 6:
             self.popup("new", target)
-        elif kind == "restore":
-            self.popup("restore")
+        elif kind in ("restore", "keys"):
+            self.popup(kind)
         elif kind == "tabs":
             for name, _, first, last in tab_labels(self.rows, self.offline):
                 if first <= column <= last:
@@ -1105,8 +1237,13 @@ class Sidebar:
         elif key == "\r":
             self.activate("agent", self.cursor)
         elif key == "x" and on_agent:
+            row = self.row
             mark_read(on_agent, dismiss=True)
             alive = self.refresh()
+            keys = self.keys()
+            if self.cursor == on_agent and on_agent in keys[row + 1:]:  # it left "Unread": stay there
+                self.cursor, self.row = keys[row], row
+                self.scroll_to(self.cursor)
             self.wait_until = 0  # the user removed the row, so the next key is for the next row
             return alive
         elif key == "a":
@@ -1147,6 +1284,7 @@ class Sidebar:
         os.set_blocking(wake, False)
         signal.set_wakeup_fd(wake)
         signal.signal(signal.SIGWINCH, lambda *_: None)
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit())  # the pane closes: run the finally below
         saved = termios.tcgetattr(0)
         tty.setraw(0)
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?7l")
@@ -1171,6 +1309,9 @@ class Sidebar:
                 else:
                     self.load()
         finally:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if self.window:
+                fade_panes(self.window, self.pane, False, self.colors)
             sys.stdout.write("\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(0, termios.TCSADRAIN, saved)
 
@@ -1202,8 +1343,7 @@ def attach(host, pane=""):
 
 def client_window(client):
     """The window id and the session name that the client shows."""
-    out = tmux("display-message", "-p", *(["-c", client] if client else []), "#{window_id} #{session_name}").stdout
-    window, _, session = out.strip().partition(" ")
+    window, _, session = client_info(client, "#{window_id} #{session_name}").partition(" ")
     return window, session
 
 
@@ -1280,7 +1420,7 @@ def go(key, client):
     name = remote_session(host)
     command = shlex.join([ME, "attach", host, pane])
     if tmux("has-session", "-t", f"={name}").returncode != 0:
-        size = tmux("display-message", "-p", *to_client, "#{client_width} #{client_height}").stdout.split()
+        size = client_info(client, "#{client_width} #{client_height}").split()
         size = ["-x", size[0], "-y", size[1]] if len(size) == 2 else []
         ssh_pane = tmux("new-session", "-dP", "-F", "#{pane_id}", *size, "-s", name, command).stdout.strip()
         # Keys go straight to the remote tmux, as after F12.
@@ -1318,8 +1458,11 @@ def go_left(client, pane):
 
 def go_next(client):
     rows, offline = snapshot()
-    target = next_agent(rows, offline, find_current(rows, *client_window(client)))
+    window, session = client_window(client)
+    target = next_agent(rows, offline, find_current(rows, window, session))
     if target:
+        if sidebar_pane(window)[1]:
+            leave_sidebar(window)
         go(key_of(target), client)
     else:
         say(client, "nothing else needs you" + (f" ({', '.join(offline)} offline)" if offline else ""))
@@ -1409,6 +1552,49 @@ def session_name(text, taken):
     if not name or name.startswith("ssh-") or name == "agents-helper":
         return ""
     return next(n for n in [name, *(f"{name}-{i}" for i in range(2, 999))] if n not in taken)
+
+
+def break_pane(client):
+    """Move the pane that the user looks at, with its program, to a session of
+    its own, and go there."""
+    window, session = client_window(client)
+    if sidebar_pane(window)[1]:
+        sys.exit("agents: go to the pane first (esc), then C-s b")
+    for host in hosts():
+        if session == remote_session(host):
+            refresh(host)  # the user can have moved there since the last poll
+    rows, offline = snapshot()
+    r = find_place(rows, window, session)
+    if not r or r["host"] in offline:
+        sys.exit("agents: this pane is not available now")
+    host, pane = r["host"], r["pane"]
+    if sum((x["host"], x["session"]) == (host, r["session"]) for x in rows) == 1:
+        sys.exit("agents: this pane is already alone in its session")
+    taken = on(host, PATH_PREFIX + "tmux list-sessions -F '#{session_name}'").stdout.split("\n")
+    # An agent has a useful title. The title of a shell is often only the host.
+    title = r["title"] if r["id"] and r["title"] != "Claude Code" else ""
+    words = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    if len(words) > 24:
+        words = words[:25].rpartition("-")[0] or words[:24]
+    name = session_name(words, taken) or session_name(re.sub(r"(-\d+)+$", "", r["session"]), taken) or session_name("pane", taken)
+    # In the old window, a pane gets the focus and not the sidebar.
+    others = [x for x in rows if (x["host"], x["window"]) == (host, r["window"]) and x is not r]
+    stay = max(others, key=lambda x: x["last"], default=None)
+    select = f"tmux select-pane -t '{stay['pane']}' || true" if stay else ":"
+    # A new session always has a pane of its own. Remove that one at the end.
+    moved = on(host, PATH_PREFIX + f"""new=$(tmux new-session -dP -F '#{{window_id}}' -x 200 -y 50 -s {name} 'tail -f /dev/null') || exit 1
+if tmux break-pane -d -s '{pane}' -t '={name}:'; then
+  tmux kill-window -t "$new"
+  {select}
+else
+  tmux kill-session -t '={name}'
+  exit 1
+fi""")
+    if moved.returncode != 0:
+        sys.exit("agents: cannot move the pane: " + clean(moved.stderr))
+    if host != LOCAL:
+        refresh(host)
+    go(f"{host}|{pane}", client)
 
 
 def why_changed(typed, name, taken):
@@ -1504,9 +1690,9 @@ def create_agent(host, folder, name, client, worktree=False):
     """Return the key of the new agent, or None and the error."""
     size = ""
     if host == LOCAL:  # with the right size at once, the sidebar can be added
-        found = tmux("display-message", "-p", *(["-c", client] if client else []), "#{client_width} #{client_height}")
-        if re.fullmatch(r"\d+ \d+", found.stdout.strip()):
-            size = "-x {} -y {}".format(*found.stdout.split())
+        found = client_info(client, "#{client_width} #{client_height}")
+        if re.fullmatch(r"\d+ \d+", found):
+            size = "-x {} -y {}".format(*found.split())
     result = on(host, PATH_PREFIX + f"tmux new-session -dP -F '#{{pane_id}}' {size} -s {shlex.quote(name)} "
                                     f"-c {shell_path(folder.replace('#', '##'))} "
                                     + agent_command(f"--worktree {name}" if worktree else ""))
@@ -1825,25 +2011,27 @@ IN ANY PANE (C-s, then the key)
   Space   back to the place before        F8, e   focus the sidebar and back
   n       new agent (also C-n alone)      f       next tab of the sidebar
   A       helpers on a remote             R       reopen lost or closed agents
+  b       move this pane to a new session ?       this list
+  C-h C-l without C-s: to the sidebar and back.   A click on an agent goes there.
 
 IN THE SIDEBAR
   j k  up down  PageUp PageDown           enter   go to the agent
   h l  tab  1-5  change the tab           esc     back to your pane
   r       reply with one line             d       close (it asks)
-  x       dismiss, nothing to answer      n       new agent on this machine
+  x       dismiss, nothing to answer      n       new agent on its machine
   a       show or hide old agents         /       find
-  o       helpers on this machine         q       hide the sidebar everywhere
+  o       helpers on its machine          q       hide the sidebar everywhere
 
 MARKS
-  !  a dialog is open                     ?  it ended with a question to you
-  +  done, and you did not look yet       ~  busy
+  ●  a dialog is open                     ?  it ended with a question to you
+  ✓  done, and you did not look yet       ❯  busy
   &  background jobs run                  grey  the machine is offline
-  >  you are here                         *  the cursor
+  *  the cursor                           green row  you are here
 """
 
 # tmux covers the pane of the user with the output of these commands, and a
 # popup closes at once after an error. So both show an error in their own way.
-FROM_KEYS = {"next", "back", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
+FROM_KEYS = {"next", "back", "break", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
 IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys"}
 
 
@@ -1876,6 +2064,8 @@ def main():
         go_next(client)
     elif cmd == "back":
         go_back(client)
+    elif cmd == "break":
+        break_pane(client)
     elif cmd == "left" and len(args) == 2:
         go_left(*args)
     elif cmd == "restore":

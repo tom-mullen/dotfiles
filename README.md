@@ -101,7 +101,7 @@ block. If you need private rules, put them in
 
 `agents` (in `bin/`) shows all Claude Code agents of this machine and of remotes in a
 sidebar in each tmux window. The keys are in the AGENTS part of `tmux/.tmux.conf`, and
-`?` in the sidebar lists them. After a restart of tmux, `C-s R` or `agents restore --all`
+`C-s ?` lists them. After a restart of tmux, `C-s R` or `agents restore --all`
 reopens the agents.
 
 `agents op-token HOST FOLDER` gives the agents in one folder their own 1Password service

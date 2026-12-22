@@ -131,9 +131,11 @@ class World:
             for args in (["init", "-q", "-b", "main"],
                          ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"]):
                 subprocess.run(["git", "-C", str(home / "code/repo"), *args], env=self.env, check=True)
-        shutil.copy(SCRIPT, self.home / "bin/agents")
+        self.program(self.home / "bin/agents", Path(SCRIPT).read_text())
         self.program(self.home / "bin/ssh", FAKE_SSH)
         self.program(self.home / "bin/pbcopy", "#!/bin/sh\ncat > \"$HOME/clipboard\"\n")
+        colors = "".join(f"palette = {i}=#{i:x}0{i:x}0{i:x}0\n" for i in range(16))
+        self.program(self.home / "bin/ghostty", f"#!/bin/sh\necho 'background = #000000\nforeground = #ffffff\n{colors}'\n")
         shutil.copy(CONF, self.home / ".tmux.conf")
         (self.home / ".config/agents/hosts").write_text(f"{REMOTE}\n" if remote else "")
         if remote:
@@ -211,7 +213,7 @@ class World:
 
     def row(self, name):
         """The sidebar row of a session, or ""."""
-        return next((line for line in self.sidebar()[2:-7] if line[3:].startswith(name + " ")), "")
+        return next((line for line in self.sidebar()[2:-9] if line[3:].startswith(name + " ")), "")
 
     def tab(self):
         return json.loads((self.home / ".cache/agents/sidebar.json").read_text())["tab"]

@@ -98,6 +98,25 @@ class Remote(unittest.TestCase):
         self.see(lambda: any(a["args"] == ["--worktree", "repo"] for a in w.agents(self.far).values()))
         self.see(lambda: w.current() == f"ssh-{REMOTE}" and w.sees("<repo>"))
 
+    def test_break_a_pane_on_the_remote(self):
+        w = self.w
+        w.remote("tmux split-window -t =beta: 'claude'")
+        self.see(lambda: len(w.agents(self.far)) == 3)
+        new = next(a for a in w.agents(self.far) if a not in (self.a, self.b))
+        pane = w.agents(self.far)[new]["tmux"].rpartition(".")[2]
+        w.remote(f"tmux select-pane -t '{pane}' -T 'Second task'")
+        w.run("refresh")
+        first = w.agents(self.far)[self.b]["tmux"].rpartition(".")[2]
+        w.run("go", f"{REMOTE}|{first}")
+        self.see(lambda: w.current() == f"ssh-{REMOTE}")
+        time.sleep(1)
+        w.remote(f"tmux select-pane -t '{pane}'")  # the user moves there, and no poll saw it
+        w.press("C-s", "b")
+        self.see(lambda: w.remote(f"tmux display-message -p -t '{pane}' '#{{session_name}}'") == "second-task")
+        self.see(lambda: w.remote("tmux list-clients -F '#{session_name}'") == "second-task")
+        self.assertEqual(w.remote("tmux list-panes -s -t =second-task -F '#{pane_id}'"), pane)
+        self.assertEqual(w.current(), f"ssh-{REMOTE}")
+
     def test_a_poll_never_connects(self):
         w = self.w
         self.assertFalse((w.home / "direct").exists())

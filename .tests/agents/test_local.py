@@ -1,4 +1,5 @@
 """End to end on one machine: the sidebar, the popups and the keys."""
+import re
 import subprocess
 import time
 import unittest
@@ -113,7 +114,7 @@ class Local(unittest.TestCase):
         self.assertEqual({w.session_of(agent): agent for agent in w.agents()}, before)
         self.see(lambda: w.sees("Need 0") and w.sees("15 older than 2w"), "quiet agents look new after a restart")
         w.set_state(before["s09"], "idle", ago=-200)  # it worked again
-        self.see(lambda: w.row("s09")[1:2] == "+")
+        self.see(lambda: w.row("s09")[1:2] == "✓")
 
     def test_reply_and_close(self):
         w = self.w
@@ -132,7 +133,7 @@ class Local(unittest.TestCase):
         self.see(lambda: "GOT<yes, it's $HOME; `id`>" in w.text(agent), "the text did not arrive unchanged")
         self.see(lambda: not w.sees("reply to"))
         w.set_state(agent, "waiting", waitingFor="permission")
-        self.see(lambda: w.row("work")[1:2] == "!")
+        self.see(lambda: w.row("work")[1:2] == "●")
         w.press("r")
         self.see(lambda: w.sees("has a dialog open"), "a dialog must not be answered from here")
         w.press("Enter")
@@ -169,16 +170,18 @@ class Local(unittest.TestCase):
         w.type("\x1b[O")  # the terminal loses the focus
         self.see(lambda: "focused" not in w.tmux("list-clients", "-F", "#{client_flags}"))
         w.set_state(agent, "busy")
-        self.see(lambda: w.row("work")[1:2] == "~")
+        self.see(lambda: w.row("work")[1:2] == "❯")
         w.set_state(agent, "waiting", waitingFor="permission")
         self.see(lambda: w.raw().count(b"\x1b]777;notify;work ") == 1, "no notification")
+        colors = w.tmux("capture-pane", "-ep", "-t", "screen", server="out").split("\n")
+        self.assertTrue(any(re.search("\x1b\\[31m●.*38;2;102;102;102m.*work", line) for line in colors), "the mark fades, or the name does not")
         time.sleep(4)
         self.assertEqual(w.raw().count(b"]777;"), 1, "one change, one notification")
         w.type("\x1b[I")
         w.set_state(agent, "busy")
         w.says(agent, "Merged.")
         w.set_state(agent, "idle")
-        self.see(lambda: w.row("work")[1:2] == "+", seconds=16)
+        self.see(lambda: w.row("work")[1:2] == "✓", seconds=16)
 
     def test_fast_keys_do_not_reach_the_agent(self):
         w = self.w
@@ -193,7 +196,7 @@ class Local(unittest.TestCase):
         w.press("Escape")
         self.see(lambda: not w.sees("folder on"))
         w.set_state(second, "waiting", waitingFor="permission")
-        self.see(lambda: w.row("two")[1:2] == "!")
+        self.see(lambda: w.row("two")[1:2] == "●")
         self.type_with("F9", "yes")
         self.see(lambda: "GOT<yes>" in w.text(second), "the text did not go to the new agent")
         self.assertNotIn("GOT", w.text(first))
@@ -276,8 +279,16 @@ class Local(unittest.TestCase):
         agents = [w.start_agent(name) for name in ("busy", "plain")]
         w.set_state(agents[0], "busy")
         w.attach("plain")
-        self.see(lambda: w.row("busy")[1:2] == "~")
+        self.see(lambda: w.row("busy")[1:2] == "❯")
         self.assertEqual(w.tab(), "Recent")
+        pane = next(line.split()[0] for line in w.tmux("list-panes", "-t", "=plain:", "-F", "#{pane_id} #{@agents_role}").split("\n")
+                    if line.endswith("sidebar"))
+        normal = lambda: "38;2;" not in w.tmux("capture-pane", "-ep", "-t", pane)
+        self.assertFalse(normal(), "the sidebar is not faded")
+        w.press("F8")
+        self.see(normal, "the sidebar stays faded with the focus", seconds=2)
+        w.press("Escape")
+        self.see(lambda: not normal(), "the sidebar is not faded again", seconds=2)
         w.press("F8")
         self.cursor_to("plain")
         for _ in range(5):
@@ -354,8 +365,124 @@ class Local(unittest.TestCase):
         w.tmux("select-pane", "-t", w.pane(agent), "-T", "\u6f22\u5b57" * 15)
         w.attach("home")
         self.see(lambda: w.row("wide") and w.row("other"))
-        time.sleep(3.5)
-        self.assertTrue(w.row("wide") and w.row("other"), w.screen())
+        w.tmux("split-window", "-d", "-t", "=wide:", "claude")
+        self.see(lambda: len(w.agents()) == 3)
+        shown = lambda: next(line.partition("│")[0] for line in w.screen().split("\n") if "漢" in line.partition("│")[0])
+        self.see(lambda: re.search(r"漢.*\.\. +(now|\d+[mh]) *$", shown()), "a wide title has no age")
+        self.assertTrue(w.sees("   wide ") and w.row("other"), w.screen())
+
+    def test_the_cursor_with_unread_agents(self):
+        w = self.w
+        w.height = 30
+        w.session("home")
+        names = [f"s{i:02}" for i in range(24)]
+        for name in names:
+            w.session(name, "claude")
+        self.see(lambda: len(w.agents()) == 24, seconds=30)
+        agents = {w.session_of(agent): agent for agent in w.agents()}
+        for i, name in enumerate(names):
+            w.set_state(agents[name], "idle", ago=13 * 3600 + i * 60)
+        for i, name in enumerate(("s20", "s21")):
+            w.set_state(agents[name], "waiting", ago=(16 + i) * 3600, waitingFor="permission")
+        w.attach("home")
+        self.see(lambda: w.sees("Unread 2"))
+        w.press("F8")
+        self.see(lambda: w.focus() == "sidebar")
+        cursor = lambda: next((line[3:6] for line in w.sidebar() if line.startswith("*")), "")
+        self.see(lambda: cursor() == "s20")
+        w.press("x")
+        self.see(lambda: w.sees("Unread 1") and cursor() == "s21", "x does not go to the next unread agent")
+        w.press("x")
+        self.see(lambda: not w.sees("Unread") and cursor(), "no cursor after the last unread agent")
+        for _ in range(18):
+            w.press("j")
+        time.sleep(0.5)
+        at = cursor()
+        self.assertTrue(at)
+        w.set_state(agents["s23"], "waiting", waitingFor="permission")
+        self.see(lambda: w.sees("Need 1"))
+        self.see(lambda: cursor() == at, "a new unread agent moves the cursor out of view")
+
+    def test_break_a_pane_into_a_session(self):
+        w = self.w
+        w.session("home")
+        first = w.start_agent("work")
+        w.tmux("split-window", "-t", "=work:", "-c", str(w.home), "claude")
+        self.see(lambda: len(w.agents()) == 2)
+        second = next(a for a in w.agents() if a != first)
+        pid = w.tmux("display-message", "-p", "-t", w.pane(second), "#{pane_pid}")
+        w.tmux("select-pane", "-t", w.pane(second), "-T", "Fix the login page: part two of the plan")
+        w.attach("work")
+        self.see(lambda: w.sees("Fix the login"))
+        w.press("C-s", "b")
+        self.see(lambda: w.current() == "fix-the-login-page-part")
+        self.assertEqual(w.tmux("display-message", "-p", "-t", w.pane(second), "#{session_name} #{pane_pid}"), f"fix-the-login-page-part {pid}")
+        self.assertEqual(w.session_of(first), "work")
+        self.see(lambda: w.tmux("list-panes", "-s", "-t", "=fix-the-login-page-part", "-F", "#{window_index} #{@agents_role}").split("\n")
+                 == ["1 sidebar", "1 "], "the first pane of the new session is still there")
+        self.see(lambda: w.row("work") and w.row("fix-the-login-page-part"))
+        w.press("C-s", "b")
+        self.see(lambda: w.sees("already alone"))
+        time.sleep(1)
+        w.tmux("split-window", "-t", "=fix-the-login-page-part:", "-c", str(w.home))
+        time.sleep(1)
+        w.press("C-s", "b")
+        self.see(lambda: w.current() == "fix-the-login-page-part-2", "a shell gets the name of its session")
+        self.assertEqual(w.focus(), "")
+
+    def test_break_takes_the_pane_of_its_own_client(self):
+        w = self.w
+        w.session("home", "cat")
+        w.tmux("split-window", "-t", "=home:", "cat")
+        w.attach("home")
+        self.see(lambda: "Recent" in w.sidebar()[0])
+        w.press("F8")
+        self.see(lambda: w.focus() == "sidebar")
+        w.press("C-s", "b")
+        self.see(lambda: w.sees("go to the pane first"))
+        w.press("Escape")
+        self.see(lambda: w.focus() == "")
+        # tmux can take the newest session for the one of the client
+        w.tmux("new-session", "-d", "-s", "other", "-x", "150", "-y", "40", "cat")
+        w.tmux("split-window", "-t", "=other:", "cat")
+        w.run("break")
+        self.see(lambda: w.current() == "home-2")
+        panes = lambda name: [line.split() for line in w.tmux("list-panes", "-s", "-t", f"={name}", "-F", "#{pane_active} #{@agents_role}").split("\n")]
+        self.assertEqual(sum(len(pane) == 1 for pane in panes("other")), 2, "a pane of another session moved")
+        self.assertIn(["1"], panes("home"), "the focus of the old window is in the sidebar")
+        w.press("C-s", "Space")
+        self.see(lambda: w.current() == "home", "back does not go to the old session")
+
+    def test_the_other_panes_fade(self):
+        w = self.w
+        w.session("home", r"printf '\033[31mred \033[38;5;244mgrey \033[0mplain\n'; exec cat")
+        w.tmux("split-window", "-d", "-t", "=home:", "cat")
+        w.attach("home")
+        line = lambda: next(line for line in w.tmux("capture-pane", "-ep", "-t", "screen", server="out").split("\n") if "plain" in line)
+        marks = lambda: w.tmux("list-panes", "-a", "-f", "#{@agents_faded}", "-F", "#{pane_id}").split()
+        options = lambda: "".join(w.tmux("show-options", "-p", "-t", pane) for pane in w.tmux("list-panes", "-a", "-f", "#{!=:#{@agents_role},sidebar}", "-F", "#{pane_id}").split())
+        self.see(lambda: "Recent" in w.sidebar()[0])
+        before = line().partition("red")
+        w.press("F8")
+        self.see(lambda: len(marks()) == 2, "the panes do not fade", seconds=3)
+        self.see(lambda: "38;2;6;6;6mred" in line() and "38;2;51;51;51mgrey" in line() and "38;2;102;102;102mplain" in line())
+        w.press("Escape")
+        self.see(lambda: not marks() and line().partition("red")[1:] == before[1:], "the colors do not come back", seconds=3)
+        self.assertEqual(options(), "")
+        w.press("F8")
+        self.see(marks)
+        w.press("q")  # this kills all sidebars
+        self.see(lambda: not marks() and options() == "", "the panes stay faded without a sidebar", seconds=3)
+        # a sidebar that was killed hard cannot repair, so the next one does it
+        w.press("F8")
+        self.see(lambda: "Recent" in w.sidebar()[0])
+        w.press("F8")
+        self.see(marks)
+        pane = w.tmux("list-panes", "-a", "-f", "#{==:#{@agents_role},sidebar}", "-F", "#{pane_id} #{pane_pid}").split()
+        w.tmux("select-pane", "-t", marks()[0], ";", "run-shell", f"pkill -KILL -P {pane[1]}; kill -KILL {pane[1]}")
+        self.see(lambda: "Recent" not in w.sidebar()[0])
+        w.run("sidebar-ensure", "all")
+        self.see(lambda: not marks() and options() == "", "the next sidebar does not repair the panes")
 
     def test_many_agents(self):
         """20 agents: each switch shows a full sidebar, with the same rows."""
@@ -363,8 +490,9 @@ class Local(unittest.TestCase):
         for i in range(20):
             w.session(f"s{i:02}", "sh -c 'claude'", "code/plain")
         self.see(lambda: len(w.agents()) == 20, seconds=25)
-        for i, agent in enumerate(w.agents()):
-            w.set_state(agent, "idle", ago=30 * DAY if i < 3 else 100 * i)
+        # s00 is on the screen, and the current agent is never folded
+        for i, agent in enumerate(sorted(w.agents(), key=w.session_of)):
+            w.set_state(agent, "idle", ago=30 * DAY if 1 <= i <= 3 else 100 * i)
         w.attach("s00")
         self.see(lambda: "Recent" in w.sidebar()[0])
         w.press("C-s", "f"), w.press("C-s", "f"), w.press("C-s", "f"), w.press("C-s", "f")
@@ -386,8 +514,11 @@ class Local(unittest.TestCase):
         self.see(lambda: w.sees("[home - main]"), "no branch in the status bar", 20)
         copied = lambda: (w.home / "clipboard").read_text()
         column = w.screen().split("\n")[0].index("alpha") + 2
-        w.click(column, 1), w.click(column, 1)
-        self.see(lambda: copied() == "alpha", "a double-click does not copy the word")
+
+        def double_click():  # again if the computer was too slow for a double-click
+            w.click(column, 1), w.click(column, 1)
+            return wait(lambda: copied() == "alpha", 1.5)
+        self.see(double_click, "a double-click does not copy the word")
         w.press("q")
         time.sleep(0.5)
         w.press("C-s", "\\")
@@ -407,6 +538,10 @@ class Local(unittest.TestCase):
         time.sleep(0.5)
         self.assertTrue(index().endswith("0"), "after F12 the keys are not for this tmux")
         w.press("F12")
+        w.press("C-s", "?")
+        self.see(lambda: w.sees("IN THE SIDEBAR"), "C-s ? does not show the keys")
+        w.press("Enter")
+        self.see(lambda: not w.sees("IN THE SIDEBAR"))
         w.press("C-s", "K")
         self.see(lambda: w.sees("(y/n)") or w.sees("ALL agents"), "C-s K must ask first")
         w.press("n")

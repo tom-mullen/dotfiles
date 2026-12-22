@@ -150,6 +150,20 @@ class States(Base):
 
 
 class Layout(Base):
+    def test_colors_without_the_focus(self):
+        self.replace("run", lambda *args, **options: m.subprocess.CompletedProcess(
+            args, 0, "background = #000000\nforeground = #ffffff\n" + "".join(f"palette = {i}=#{i:x}0{i:x}0{i:x}0\n" for i in range(16)), ""))
+        colors = m.terminal_colors()
+        self.assertEqual([colors[i] for i in ("9", "16", "196", "231", "232", "255")],
+                         [(144,) * 3, (0,) * 3, (255, 0, 0), (255,) * 3, (8,) * 3, (238,) * 3])
+        self.assertEqual(m.faded("", colors), "38;2;102;102;102")
+        self.assertEqual(m.faded(m.GREY, colors), "38;2;66;66;66")
+        self.assertEqual(m.faded(m.HERE, colors), "1;38;2;0;0;0;48;2;13;13;13")
+        self.assertEqual(m.faded("1;31;7", colors), "1;38;2;0;0;0;48;2;6;6;6")
+        self.assertEqual(m.faded(m.HERE, {}), "2;" + m.HERE)
+        self.replace("run", lambda *args, **options: m.subprocess.CompletedProcess(args, 1, "", ""))
+        self.assertEqual(m.terminal_colors(), {})
+
     def test_every_frame_has_the_right_size(self):
         r = rows()
         for offline in ({"far": 0}, {"far": 0, "box": NOW - 720}, {"far": NOW - 6 * DAY}):
@@ -165,16 +179,68 @@ class Layout(Base):
     def test_rows_keep_their_order_when_a_state_changes(self):
         r = rows()
         order = [line[1] for line in m.sidebar_list(r, {}, tab="All")]
-        self.assertEqual([k for k in order if k and "|" in k][:4], [m.key_of(r[i]) for i in (4, 2, 1, 3)])
+        self.assertEqual([line[1] for line in m.sidebar_list(r, {}, tab="All") if line[0] == "agent"][:4], [m.key_of(r[i]) for i in (4, 2, 1, 3)])
         r[3]["state"] = "IDLE"
         self.assertEqual([line[1] for line in m.sidebar_list(r, {}, tab="All")], order)
+
+    def test_agents_of_one_session_are_below_its_name(self):
+        r = rows()
+        r[8].update(session="c", state="BUSY")  # the same name on another host is another session
+        for tab in ("All", "Recent", "Need"):
+            lines = m.sidebar_list(r, {}, tab=tab)
+            at = next(i for i, line in enumerate(lines) if line[0] == "session")
+            self.assertEqual([line[0] for line in lines].count("session"), 1, tab)
+            shown = text(lines)[at:at + 3]
+            self.assertEqual(shown[0].rstrip(), "   b-very-long-session-name")
+            self.assertEqual([line[1] for line in lines[at + 1:at + 3]], [m.key_of(r[2]), m.key_of(r[1])], tab)
+            self.assertTrue(all(line.startswith(" ●   Title of") for line in shown[1:]), shown)
+        self.assertNotIn("session", [line[0] for line in m.sidebar_list(r[2:], {}, tab="All")])
+
+    def test_unread_agents_are_on_top(self):
+        r = rows()
+        r[1]["read"] = NOW  # seen, but not answered
+        lines = m.sidebar_list(r, {}, tab="Recent")
+        shown = [line.strip() for line in text(lines)]
+        end = shown.index("")
+        self.assertEqual(shown[0], "Unread 2")
+        self.assertEqual({line[1] for line in lines[1:end] if line[0] == "agent"}, {m.key_of(r[2]), m.key_of(r[3])})
+        keys = [line[1] for line in lines if line[0] == "agent"]
+        self.assertEqual(len(keys), len(set(keys)), "an agent is shown two times")
+        self.assertIn(m.key_of(r[1]), [line[1] for line in lines[end:]])
+        for one in r:
+            one["read"] = NOW
+        self.assertFalse(any("Unread" in line for line in text(m.sidebar_list(r, {}, tab="Recent"))))
+
+    def test_wide_characters_have_two_columns(self):
+        r = rows()[:1]
+        r[0]["session"] = "漢字" * 9
+        line, = text(m.sidebar_list(r, {}, tab="Recent"))
+        self.assertEqual(m.cells(line), m.ROW_WIDTH)
+        self.assertTrue(line.endswith("  24h"), line)
+        self.assertEqual(m.cells(m.cut("漢" * 20, 9)), 8)
+
+    def test_a_single_agent_has_only_the_session_name(self):
+        r = rows()[3:4]
+        r[0]["read"] = NOW
+        for here in (None, m.key_of(r[0])):
+            line, = text(m.sidebar_list(r, {}, current=here, tab="Recent"))
+            self.assertIn(r[0]["session"], line)
+            self.assertNotIn("Title", line)
+            self.assertEqual(len(line), m.ROW_WIDTH)
+
+    def test_one_shown_agent_of_a_larger_session_has_its_title(self):
+        r = rows()[1:3]
+        r[0]["state"] = "BUSY"
+        name, title = text(m.sidebar_list(r, {}, tab="Busy"))
+        self.assertIn(r[0]["session"], name)
+        self.assertIn("Title of", title)
 
     def test_tabs(self):
         r = rows()
         keys = lambda tab: [line[1] for line in m.sidebar_list(r, {}, tab=tab) if line[0] == "agent"]
         self.assertEqual(len(keys("Need")), 3)
         self.assertEqual(keys("Busy"), [m.key_of(r[4])])
-        self.assertEqual(keys("Recent")[:2], [m.key_of(r[3]), m.key_of(r[4])])
+        self.assertEqual(keys("Recent")[:4], [m.key_of(r[i]) for i in (3, 2, 1, 4)])  # first the unread ones
         many = [dict(r[i % 5], state=s) for i, s in enumerate(["WAIT"] * 12 + ["BUSY"] * 14 + ["JOBS"] * 13)]
         labels = m.tab_labels(many, {})
         self.assertLessEqual(labels[-1][3], m.ROW_WIDTH)
@@ -198,6 +264,7 @@ class Layout(Base):
 
     def test_the_symbol_key_is_always_the_last_line(self):
         frame, _ = m.sidebar_frame(rows(), {}, 20, 5)
+        self.assertEqual([line.strip() for line in text(frame)[-4:-1]], ["", "C-s ?  shortcuts", ""])
         self.assertEqual(text(frame)[-1].split(), [x for s, word in m.LEGEND.items() for x in (m.SYMBOLS[s], word)])
 
     def test_next_goes_through_all_and_skips_offline_hosts(self):

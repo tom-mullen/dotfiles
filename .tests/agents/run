@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Run all tests, at most three at the same time (each has its own tmux servers).
+
+  .tests/agents/run            all tests
+  .tests/agents/run restore    only tests with this text in their name
+"""
+import subprocess
+import sys
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True
+
+
+def names(suite):
+    for test in suite:
+        yield from names(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+
+
+def run(jobs):
+    start = time.time()
+    result = subprocess.run([sys.executable, "-B", "-m", "unittest", *jobs], cwd=HERE, capture_output=True, text=True)
+    print(f"{'ok  ' if result.returncode == 0 else 'FAIL'} {time.time() - start:5.1f}s  "
+          + (jobs[0] if len(jobs) == 1 else f"{len(jobs)} fast tests"), flush=True)
+    return "" if result.returncode == 0 else result.stderr
+
+
+found = [n for n in names(unittest.defaultTestLoader.discover(str(HERE))) if all(a in n for a in sys.argv[1:])]
+if not found:
+    sys.exit(f"no test matches: {' '.join(sys.argv[1:])}")
+slow = [[n] for n in found if n.startswith(("test_local", "test_remote"))]
+fast = [n for n in found if [n] not in slow]
+with ThreadPoolExecutor(3) as pool:
+    problems = [p for p in pool.map(run, slow + ([fast] if fast else [])) if p]
+print("\n".join(problems))
+sys.exit(bool(problems))

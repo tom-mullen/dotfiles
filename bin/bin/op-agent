@@ -1,0 +1,82 @@
+#!/bin/sh
+# agents-op-wrapper: installed as ~/.local/bin/op by `agents op-token`.
+#
+# In a Claude Code shell, a read uses the service account of the folder it runs
+# in, so that op does not wait for a desktop approval that nobody sees. The
+# Keychain item is service "agents-op", account = the folder relative to $HOME.
+# The closest parent folder with an item wins. A git worktree uses the item of
+# its main repo. All other use goes to the real op unchanged: your own shells,
+# writes, and folders without an item. OP_AS_ME=1 skips the wrapper once.
+#
+# This keeps honest agents in scope. It is not a security boundary: every agent
+# runs as you, and can change folder or read the Keychain itself.
+real=
+for p in /opt/homebrew/bin/op /usr/local/bin/op /usr/bin/op; do
+  [ -x "$p" ] && real=$p && break
+done
+[ -n "$real" ] || { echo "op wrapper: the 1Password CLI is not installed" >&2; exit 127; }
+
+if [ -z "$CLAUDECODE" ] || [ -n "$OP_AS_ME" ]; then
+  exec "$real" "$@"
+fi
+# The account can come before the command: op --account X item get ...
+case $1 in
+  --account) what="$3 $4" ;;
+  --account=*) what="$2 $3" ;;
+  *) what="$1 $2" ;;
+esac
+case $what in
+  read\ * | run\ * | inject\ * | whoami\ * | "item get" | "item list" | "vault get" | "vault list") ;;
+  *) exec "$real" "$@" ;;
+esac
+
+# Print the token for folder $1 or its closest parent, and set $scope.
+find_token() {
+  scope=$1
+  while :; do
+    case $scope in "$home"/*) ;; *) return 44 ;; esac
+    token=$(security find-generic-password -s agents-op -a "${scope#"$home"/}" -w 2>/dev/null)
+    code=$?
+    [ $code -eq 44 ] || return $code
+    scope=${scope%/*}
+  done
+}
+home=$(cd "$HOME" && pwd -P)
+find_token "$(pwd -P)"
+code=$?
+if [ $code -eq 44 ]; then
+  main=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && find_token "${main%/.git}"
+  code=$?
+  [ -n "$main" ] || code=44
+fi
+case $code in
+  0) ;;
+  44)
+    [ -n "$OP_SERVICE_ACCOUNT_TOKEN" ] ||
+      echo "op wrapper: no service account for this folder, so op can wait for the user's approval. If you work on a project, cd to its folder first." >&2
+    exec "$real" "$@" ;;
+  *) echo "op wrapper: the Keychain is locked. Ask the user to run the 'unlock' helper (prefix A)." >&2; exit 1 ;;
+esac
+
+# The token selects the account, so remove --account, but not from the command
+# that follows "--" in `op run`.
+skip= rest=
+for a do
+  shift
+  if [ -z "$rest" ]; then
+    [ -n "$skip" ] && { skip=; continue; }
+    case $a in
+      --) rest=1 ;;
+      --account) skip=1; continue ;;
+      --account=*) continue ;;
+    esac
+  fi
+  set -- "$@" "$a"
+done
+unset OP_ACCOUNT
+export OP_SERVICE_ACCOUNT_TOKEN="$token"
+case $1 in run | inject) exec "$real" "$@" ;; esac
+"$real" "$@"
+code=$?
+[ $code -eq 0 ] || echo "op wrapper: this used the service account of ${scope#"$home"/}. If it has no access to this vault, tell the user. OP_AS_ME=1 uses the desktop approval, so the user must be present." >&2
+exit $code

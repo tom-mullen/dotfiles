@@ -1,4 +1,5 @@
 gcloud/
+__pycache__/
 **/logs/
 **/*.db
 **/*.log

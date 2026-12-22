@@ -97,8 +97,23 @@ This repo is public. Keep client and org details out of it. The `autoMode` rules
 block. If you need private rules, put them in
 `/Library/Application Support/ClaudeCode/managed-settings.json` on that host.
 
+## Claude Code Agents in tmux
+
+`agents` (in `bin/`) shows all Claude Code agents of this machine and of remotes in a
+sidebar in each tmux window. The keys are in the AGENTS part of `tmux/.tmux.conf`, and
+`?` in the sidebar lists them. After a restart of tmux, `C-s R` or `agents restore --all`
+reopens the agents.
+
+`agents op-token HOST FOLDER` gives the agents in one folder their own 1Password service
+account. It installs `op-agent` as `~/.local/bin/op` on that host, and keeps the token in
+the Keychain. This keeps honest agents in scope, but is not a security boundary.
+
+`.tests/agents/run` runs the tests, on tmux servers of their own.
+
 ## Per-Host Files (not in this repo)
 
+- `~/.config/agents/hosts`: one ssh alias per line, for `agents`
+- `~/.config/agents/actions`: extra helpers for `agents do`, as `name = remote command`
 - `~/.tmux.local.conf`: tmux overrides for one host, e.g. `set -g status-bg magenta`
 - `~/.config/db/connections.lua`: vim-dadbod-ui connections
 

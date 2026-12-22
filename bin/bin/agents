@@ -1,0 +1,1926 @@
+#!/usr/bin/env python3
+"""Track Claude Code agents in every tmux pane, on this host and on remotes.
+
+  agents pick            choose an agent or session and jump to it
+  agents back            jump to the place before this one, local or remote
+  agents new [HOST]      start an agent: machine and folder, then name
+  agents restore [--all] reopen agents after a restart, or closed ones.
+                         --all: all that the restart closed, without a list
+  agents reply KEY       send one line to an agent without going there
+  agents keys            show all keys and marks
+  agents filter          show the next tab of the sidebar
+  agents next            jump to the next agent that needs attention
+  agents sidebar         show the sidebar, or move the focus to it and back
+  agents list [--all]    print the table
+  agents connect [HOST]  open the shared SSH connection to the remotes
+  agents do [HOST [ACT]] run a helper on a remote (gcloud login, unlock, ...)
+  agents op-token HOST FOLDER
+                         store the 1Password token that is in the clipboard for
+                         agents in FOLDER on HOST ("local" = this machine)
+
+Remotes: one ssh host alias per line in ~/.config/agents/hosts.
+Extra helpers: "name = remote command" lines in ~/.config/agents/actions.
+
+State comes from ~/.claude/sessions/<pid>.json, which Claude Code maintains.
+That file is internal to Claude Code, so an update can change its format.
+"""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+import tty
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+CONF = HOME / ".config/agents"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "agents"
+SOCKETS = HOME / ".cache/agents"  # a socket path must be short
+VIEW = CACHE / "sidebar.json"
+HISTORY = CACHE / "history.json"
+AGENT = "claude"  # the command that starts an agent
+KNOWN = CACHE / "known.json"
+ME = str(Path(__file__).absolute())
+LOCAL = "local"
+REMOTE_REFRESH = 3  # seconds between background polls of a remote
+STALE = 60  # after this many seconds, remote data is shown as offline
+SIDEBAR_WIDTH = 36
+SIDEBAR_MIN_WINDOW = 110  # a narrower window gets no sidebar
+OLD = 14 * 86400  # quiet agents older than this are folded in the sidebar
+UNREAD_WINDOW = 12 * 3600  # on first run, older finished turns count as read
+
+PATH_PREFIX = 'PATH="$HOME/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
+CLIENT_FILE = "$HOME/.cache/agents/client-" + re.sub(r"\W", "-", socket.gethostname().split(".")[0]) + (
+    "-" + hashlib.sha256(str(CACHE).encode()).hexdigest()[:8] if CACHE != SOCKETS else "")
+PANE_FIELDS = ("pane_id", "session_name", "window_index", "pane_index", "pane_active",
+               "window_active", "session_attached", "pane_current_command", "@agents_role", "window_id", "pane_last", "pane_title")
+MARK = "--agents--"
+COLLECT = (
+    PATH_PREFIX
+    + "tmux -u list-panes -a -F " + shlex.quote("\t".join("#{%s}" % f for f in PANE_FIELDS)) + " 2>/dev/null; "
+    + f"echo {MARK}; "
+    + f'[ -f "{CLIENT_FILE}" ] && tmux display-message -p -c "$(cat "{CLIENT_FILE}")" "#{{pane_id}}" 2>/dev/null; '
+    + f"echo {MARK}; "
+    + "tmux display-message -p '#{pid}-#{start_time}' 2>/dev/null; "
+    + f"echo {MARK}; "
+    + 'for f in "$HOME"/.claude/sessions/*.json; do p=${f##*/}; '
+    + 'kill -0 "${p%.json}" 2>/dev/null && echo "@@" && cat "$f" && echo; done; true'
+)
+
+# Helpers run in an interactive ssh session inside a popup. On macOS the login
+# keychain is locked for ssh sessions, but not for the remote tmux server that
+# the agents run in, so helpers that use the keychain must run in that server.
+IN_REMOTE_TMUX = {"unlock", "gh"}
+UNLOCK = 'security unlock-keychain "$HOME/Library/Keychains/login.keychain-db"'
+ACTIONS = {
+    "gcloud": "gcloud auth login --no-launch-browser --update-adc",
+    "unlock": UNLOCK,
+    "gh": "gh auth status || GH_BROWSER=echo gh auth login -h github.com --web",
+    "shell": 'exec "$SHELL" -l',
+}
+# Sign-in pages that a helper may open in the local browser. A remote host
+# chooses this text, so keep the list narrow.
+SIGN_IN_URL = re.compile(
+    rb"https://(?:accounts\.google\.com/|github\.com/login/device|claude\.ai/oauth/)[^\s\x1b\x07]*(?=[\s\x1b\x07])")
+
+ORDER = ["WAIT", "ASKS", "DONE", "BUSY", "JOBS", "IDLE", "PANE"]
+
+
+# ---- processes -------------------------------------------------------------
+
+def run(cmd, timeout=10, stdin=None):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+
+
+def tmux(*args):
+    return run(["tmux", *args])
+
+
+def private(folder):
+    """Make a folder that only the user can read: titles and questions of the
+    agents are in it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.stat().st_mode & 0o077:
+        folder.chmod(0o700)
+
+
+def latest_client(*target):
+    """The client that the user typed in last."""
+    clients = tmux("list-clients", *target, "-F", "#{client_activity} #{client_name}").stdout.splitlines()
+    return max(clients, default=" ").split(" ", 1)[1]
+
+
+def key_client():
+    """The client that a key binding or a popup belongs to, or ""."""
+    return os.environ.get("AGENTS_CLIENT") or (latest_client() if os.environ.get("AGENTS_POPUP") else "")
+
+
+def say(client, text):
+    """A short message in the status line."""
+    tmux("display-message", *(["-c", client] if client else []), f"agents: {text}")
+
+
+def ssh(host, *opts):
+    private(SOCKETS)
+    return ["ssh", "-o", f"ControlPath={SOCKETS}/cm-%n", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=6", *opts, host]
+
+
+def connected(host):
+    return run(ssh(host, "-O", "check"), timeout=3).returncode == 0
+
+
+def connect(host):
+    """Open the shared connection. It can cause a 1Password prompt, so only
+    commands that the user starts call this, never the background poll."""
+    if connected(host):
+        return True
+    # ssh -f keeps stderr open in the background, so do not capture it.
+    try:
+        return subprocess.run(
+            ssh(host, "-o", "ControlMaster=yes", "-o", "ControlPersist=yes", "-o", "BatchMode=yes", "-fN"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        ).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def on(host, script, timeout=10, stdin=None):
+    """Run a script on a host, only over the shared connection. If that is
+    gone, ssh would connect by itself, and 1Password would ask the user. With
+    ProxyCommand=false this second way always fails."""
+    command = ["sh", "-c", script] if host == LOCAL else ssh(
+        host, "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false") + ["sh -c " + shlex.quote(script)]
+    return run(command, timeout, stdin)
+
+
+# ---- state -----------------------------------------------------------------
+
+def config_lines(name):
+    try:
+        lines = (CONF / name).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    return [s for s in (line.split("#", 1)[0].strip() if name == "hosts" else line.strip() for line in lines)
+            if s and not s.startswith("#")]
+
+
+def hosts():
+    # An alias that starts with "-" would be read by ssh as an option.
+    return [h for h in config_lines("hosts") if re.fullmatch(r"[A-Za-z0-9_][\w.@-]*", h)]
+
+
+def write_atomic(path, data):
+    private(path.parent)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+@contextlib.contextmanager
+def seen_state():
+    """What the user has looked at: {"read": {id: time}, "dismissed": {id: since}}."""
+    private(CACHE)
+    path = CACHE / "seen.json"
+    with open(CACHE / "seen.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            state = {"baseline": time.time() - UNREAD_WINDOW, "read": {}, "dismissed": {}}
+        before = json.dumps(state)
+        for name in ("read", "dismissed", "told"):
+            state[name] = {i: at for i, at in state.get(name, {}).items() if time.time() - at < 180 * 86400}
+        yield state
+        if json.dumps(state) != before or not path.exists():
+            write_atomic(path, state)
+
+
+def clean(text):
+    """Titles come from other programs. Drop control characters, and "#" so
+    that tmux cannot expand a title as a format such as #(command)."""
+    text = "".join(c for c in text if c.isprintable()).replace("#", "")
+    return re.sub(r"^[^\w(\[/~\"']+", "", text).strip()
+
+
+def parse(output):
+    panes_text, viewing, server, sessions_text = (re.split(rf"^{MARK}\n", output, flags=re.M) + ["", "", ""])[:4]
+    # A state file from before the start of tmux belongs to an ended agent, also
+    # when another process has its pid now.
+    since_start = float(server.strip().rpartition("-")[2] or 0) * 1000 - 5000
+    sessions, torn = {}, False
+    for text in ("\n" + sessions_text).split("\n@@\n")[1:]:
+        try:
+            s = json.loads(text)
+            s = {"id": str(s["sessionId"]), "status": str(s.get("status")), "pane": str(s.get("tmux")).rpartition(".")[2],
+                 "started": float(s.get("startedAt") or 0), "name": clean(str(s.get("name") or "")),
+                 "since": float(s.get("statusUpdatedAt") or s.get("updatedAt") or 0) / 1000,
+                 "cwd": str(s.get("cwd") or ""), "why": clean(str(s.get("waitingFor") or ""))}
+        except (ValueError, TypeError, LookupError, AttributeError):
+            torn = True  # Claude Code writes in place, or it has a new format
+            continue
+        if s["started"] >= max(since_start, sessions.get(s["pane"], s)["started"]):
+            sessions[s["pane"]] = s
+    rows = []
+    for line in panes_text.splitlines():
+        parts = line.split("\t", len(PANE_FIELDS) - 1)
+        if len(parts) == len(PANE_FIELDS):
+            p = dict(zip(PANE_FIELDS, parts))
+            s = sessions.get(p["pane_id"], {})
+            rows.append({
+                "pane": p["pane_id"], "session": clean(p["session_name"]),
+                "index": f"{p['window_index']}.{p['pane_index']}",
+                "visible": p["pane_active"] == p["window_active"] == "1" and p["session_attached"] != "0",
+                "title": clean(p["pane_title"]) or s.get("name") or p["pane_current_command"],
+                "role": p["@agents_role"], "window": p["window_id"],
+                "active": p["pane_active"] == "1", "last": p["pane_last"] == "1", "id": s.get("id"), "status": s.get("status"),
+                "cwd": s.get("cwd", ""), "why": s.get("why", ""), "since": s.get("since", 0),
+            })
+    return {"at": time.time(), "viewing": viewing.strip(), "rows": rows, "torn": torn,
+            "server": server.strip()}
+
+
+def open_question(line):
+    """The question that a message ends with, or "". The line is one entry of a
+    transcript. A list of options can follow the question."""
+    try:
+        blocks = json.loads(line)["message"]["content"]
+        text = [b["text"] for b in blocks if b.get("type") == "text" and b["text"].strip()][-1]
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return ""
+    text = text[-8000:]  # the end is enough, and the patterns are slow on long lines
+    text = re.sub(r"```.*?```|`[^`\n]*\?[^`\n]*`|https?://\S+", " ", text, flags=re.S)
+    parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    is_list = lambda p: re.match(r"([-*]|\d+[.)])\s", p)
+    while len(parts) > 1 and is_list(parts[-1]) and "?" not in parts[-1]:
+        parts.pop()
+    asked = re.findall(r"[^.?!\n]*[^.?!\s]\?(?=[\s*_\")]|$)", parts[-1][-1000:]) if parts else []
+    return clean(asked[-1].strip(" *_-"))[:300] if asked else ""
+
+
+def add_questions(host, rows):
+    """Read the last message of each agent whose turn ended, once per turn."""
+    before = {(r["id"], r["since"]): r["question"] for r in (cached(host) or {"rows": []})["rows"]
+              if r["id"] and r.get("question") is not None}
+    ended = [r for r in rows if r["id"] and r["status"] in ("idle", "shell")]
+    for r in rows:
+        r["question"] = before.get((r["id"], r["since"]))
+    unread = [r["id"] for r in ended if r["question"] is None and re.fullmatch(r"[\w-]+", r["id"])]
+    if not unread:
+        return
+    found = on(host, f"""for i in {' '.join(unread)}; do
+  echo "@@$i"
+  for f in "$HOME"/.claude/projects/*/"$i.jsonl"; do
+    [ -f "$f" ] && tail -c 400000 "$f" | LC_ALL=C grep '"type":"assistant"' | LC_ALL=C grep '"type":"text"' | tail -n 1
+  done
+done; true""")
+    if found.returncode != 0:
+        return
+    last = dict(re.findall(r"^@@([\w-]+)\n(\{.*)$", found.stdout, re.M))
+    for r in ended:
+        if r["id"] in unread:
+            question = open_question(last.get(r["id"], ""))
+            # Just after the end of a turn, the message can still be unwritten.
+            r["question"] = question if question or time.time() - r["since"] > 10 else None
+
+
+def collect(host):
+    """Poll a host and cache the result. If a state file was read during a
+    write, keep the last known agent in that pane."""
+    started = time.time()
+    result = on(host, COLLECT)
+    if result.returncode != 0 or MARK not in result.stdout:
+        return cached(host)
+    data = parse(result.stdout)
+    data["started"] = started
+    old = cached(host) or {"rows": []}
+    data["torn_at"] = (old.get("torn_at") or started) if data["torn"] else 0
+    if data["torn"] and started - data["torn_at"] < 60:
+        before = {r["pane"]: r for r in old["rows"]}
+        data["rows"] = [before[r["pane"]] if not r["id"] and before.get(r["pane"], {}).get("id") else r
+                        for r in data["rows"]]
+    if data["server"]:
+        remember(host, data)
+    add_questions(host, data["rows"])
+    write_atomic(cache_file(host), data)
+    return data
+
+
+@contextlib.contextmanager
+def known_agents():
+    """Per host: the tmux server, its agents, and the agents to reopen.
+    {host: {"server": id, "agents": {id: agent}, "lost": {id: agent},
+            "reopened": {id: {"at": time, "since": time}}}}"""
+    private(CACHE)
+    with open(CACHE / "known.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(KNOWN.read_text())
+        except (FileNotFoundError, ValueError):
+            state = {}
+        before = json.dumps(state)
+        yield state
+        if json.dumps(state) != before:
+            write_atomic(KNOWN, state)
+
+
+def remember(host, data):
+    """If the tmux server is a new one, the agents of the old one are lost.
+    In a shutdown the agents can end just before the server, so an agent that
+    ended counts for two minutes."""
+    now = time.time()
+    with known_agents() as state:
+        keep_age(state.get(host, {}).get("reopened", {}), data["rows"])
+    live = {r["id"]: {k: r[k] for k in ("session", "index", "cwd", "title", "since")} for r in data["rows"] if r["id"]}
+    with known_agents() as state:
+        known = state.setdefault(host, {"server": data["server"], "agents": {}, "lost": {}})
+        recent = {i: a for i, a in known["agents"].items() if now - a.get("gone", now) < 120}
+        if known["server"] != data["server"]:
+            known["lost"].update({i: {**a, "why": "restart", "at": now} for i, a in recent.items()})
+            known["server"], recent = data["server"], {}
+        known["agents"] = {**{i: {"gone": now, **a} for i, a in recent.items() if i not in live}, **live}
+        # An agent that closed after this poll began is still in its data.
+        known["lost"] = {i: a for i, a in known["lost"].items()
+                         if (i not in live or a["at"] > data["started"]) and now - a["at"] < 30 * 86400}
+
+
+def keep_age(reopened, rows):
+    """A reopened agent reports a new time. Until it works again, use the old
+    one, so that a quiet agent does not look new and unread."""
+    for r in rows:
+        old = reopened.get(r["id"])
+        if old and r["status"] in ("idle", "shell") and r["since"] < old["at"] + 180:
+            r["since"] = old["since"]
+        elif old:
+            del reopened[r["id"]]
+
+
+def lost_agents():
+    """(host, id, agent), first those lost in a restart, the newest first."""
+    try:
+        state = json.loads(KNOWN.read_text())
+    except (FileNotFoundError, ValueError):
+        return []
+    lost = [(host, i, a) for host in [LOCAL, *hosts()] for i, a in state.get(host, {}).get("lost", {}).items()]
+    return sorted(lost, key=lambda x: (x[2]["why"] != "restart", -x[2]["since"]))
+
+
+def cache_file(host):
+    return CACHE / f"host-{host}.json"
+
+
+def cached(host):
+    try:
+        return json.loads(cache_file(host).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def refresh(host):
+    if connected(host):
+        collect(host)
+
+
+def refresh_all():
+    """Poll each remote once. The lock drops overlapping polls."""
+    private(CACHE)
+    with open(CACHE / "refresh.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        for host in hosts():
+            refresh(host)
+
+
+def refresh_in_background():
+    ages = [time.time() - (cached(h) or {"at": 0})["at"] for h in hosts()]
+    try:
+        tried = time.time() - (CACHE / "refresh.lock").stat().st_mtime
+    except FileNotFoundError:
+        tried = STALE
+    # Look for an offline host less often.
+    if any(REMOTE_REFRESH < age < STALE or age >= STALE and tried > 15 for age in ages):
+        subprocess.Popen([ME, "refresh"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def snapshot():
+    """All panes, most urgent first, and the remotes that are offline."""
+    data = {LOCAL: collect(LOCAL) or {"at": 0, "viewing": "", "rows": []}}
+    offline = {}  # host: time of its last data, or 0
+    for host in hosts():
+        remote = cached(host)
+        if remote:
+            data[host] = remote
+        if not remote or time.time() - remote["at"] > STALE:
+            offline[host] = remote["at"] if remote else 0
+    # A pane on the screen counts as seen only while the terminal has the focus.
+    watching = terminal_focused()
+    attached = {r["session"] for r in data[LOCAL]["rows"] if r["visible"]}
+    rows = []
+    with seen_state() as seen:
+        for host, d in data.items():
+            for r in d["rows"]:
+                if r.get("role") == "sidebar":
+                    continue
+                looking = watching and (r["visible"] if host == LOCAL else (
+                    r["pane"] == d["viewing"] and clean(remote_session(host)) in attached))
+                if looking and r["id"]:
+                    # Rounded, so that the file changes at most once a minute.
+                    seen["read"][r["id"]] = max(seen["read"].get(r["id"], 0), r["since"], d["at"] // 60 * 60)
+                rows.append({**r, "host": host, "read": seen["read"].get(r["id"], 0), "state": classify(r, seen)})
+    rows.sort(key=lambda r: (ORDER.index(r["state"]), -r["since"], r["host"], r["session"], r["index"]))
+    return rows, offline
+
+
+def terminal_focused():
+    return "focused" in tmux("list-clients", "-F", "#{client_flags}").stdout
+
+
+def news(rows, offline):
+    """Agents that need the user since the last call, for a notification.
+    While the terminal has the focus, the sidebar already shows them."""
+    now, fresh = time.time(), []
+    with seen_state() as seen:
+        told = seen.setdefault("told", {})
+        for r in rows:
+            if needs_you(r, offline) and told.get(r["id"]) != r["since"]:
+                told[r["id"]] = r["since"]
+                if now - r["since"] < 180:
+                    fresh.append(r)
+    return [] if terminal_focused() else fresh
+
+
+def detail_text(r):
+    """What the agent wants, or its title."""
+    if r["state"] == "ASKS":
+        return r["question"]
+    return f"{r['why']}: {r['title']}" if r["state"] == "WAIT" and r["why"] else r["title"]
+
+
+def notification(fresh):
+    """The escape sequence for a desktop notification, passed through tmux."""
+    if len(fresh) == 1:
+        r = fresh[0]
+        head = f"{place(r)} " + ({"WAIT": "waits for you", "ASKS": "asks"}.get(r["state"], "is done"))
+        body = detail_text(r)
+    else:
+        head, body = f"{len(fresh)} agents need you", ", ".join(place(r) for r in fresh)
+    head, body = (clean(t).replace(";", ",")[:120] for t in (head, body))
+    return f"\x1bPtmux;\x1b\x1b]777;notify;{head};{body}\x07\x1b\\"
+
+
+def classify(r, seen):
+    if not r["id"]:
+        return "PANE"
+    if r["status"] == "busy":
+        return "BUSY"
+    if r["status"] == "waiting":
+        return "IDLE" if seen["dismissed"].get(r["id"]) == r["since"] else "WAIT"
+    if r.get("question") and seen["dismissed"].get(r["id"]) != r["since"] and time.time() - r["since"] < OLD:
+        return "ASKS"  # until the user answers or dismisses it, also after a look
+    # "idle" and "shell" both mean that the turn ended. "shell" also has
+    # background jobs, but the agent can still be waiting for an answer.
+    if r["since"] > seen["read"].get(r["id"], seen["baseline"]):
+        return "DONE"
+    return "JOBS" if r["status"] == "shell" else "IDLE"
+
+
+def find(key):
+    host, _, pane = key.partition("|")
+    if not re.fullmatch(r"%\d+", pane) or (host != LOCAL and host not in hosts()):
+        sys.exit(f"agents: bad key {key!r}")
+    return host, pane
+
+
+def mark_read(key, dismiss=False):
+    find(key)
+    for r in snapshot()[0]:
+        if key == f"{r['host']}|{r['pane']}" and r["id"]:
+            with seen_state() as seen:
+                seen["read"][r["id"]] = time.time()
+                if dismiss:
+                    seen["dismissed"][r["id"]] = r["since"]
+
+
+# ---- output ----------------------------------------------------------------
+
+def age(since):
+    if not since:
+        return "-"
+    s = int(max(0, time.time() - since))
+    for limit, unit, name in ((3600, 60, "m"), (48 * 3600, 3600, "h"), (OLD, 86400, "d")):
+        if s < limit:
+            return f"{s // unit}{name}" if s >= 60 else "now"
+    return f"{s // (7 * 86400)}w"
+
+
+def place(r):
+    return r["session"] if r["host"] == LOCAL else f"{r['host']}/{r['session']}"
+
+
+def table(show_all=False, client=""):
+    """The picker: places visited before come first, newest first, then the
+    order of the sidebar. The current place is last, so that the first row is
+    the place before this one."""
+    rows, offline = snapshot()
+    here = find_place(rows, *client_window(client))
+    with_agent = {(r["host"], r["session"]) for r in rows if r["id"]}
+    chosen = []
+    for r in sorted(rows, key=lambda r: ([LOCAL, *hosts()].index(r["host"]), position(r), not r["active"])):
+        name = (r["host"], r["session"])
+        if r["host"] == LOCAL and r["session"] in map(remote_session, hosts()):
+            continue
+        if r["id"] or show_all or name not in with_agent:
+            chosen.append(r)
+            with_agent.add(name)
+    recent = {key: i for i, key in enumerate(history())}
+    chosen.sort(key=lambda r: (r is here, recent.get(key_of(r), len(recent))))
+    for r in chosen:
+        tag = r["state"] if r["state"] in TAGS else ""
+        title = (r["title"] if r["id"] else "(no agent)") + (f" ({r['why']})" if tag == "WAIT" and r["why"] else "")
+        note = " offline" if r["host"] in offline else " (here)" if r is here else ""
+        yield (f"{key_of(r)}\t\x1b[{TAGS.get(tag, '')}m{SYMBOLS.get(tag, ' ')} {tag:<4}\x1b[0m {cut(r['session'], 24):<24} {r['host']:<9} "
+               f"{age(r['since']) if r['id'] else '':>4}  {title}{note}")
+    for host, seen_at in offline.items():
+        if not seen_at:
+            yield f"{host}|\t\x1b[1;35m  OFF \x1b[0m {'':<24} {host:<9}       not connected"
+
+
+# ---- sidebar ---------------------------------------------------------------
+# Each window has its own sidebar pane, because a tmux pane belongs to one
+# window. Only the visible sidebar polls. The others follow VIEW, so a switch
+# shows the same list at the same scroll position.
+#
+# Rows keep their place: the order is host, session, window, pane. A change of
+# state changes a tag, and never moves a row.
+
+TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
+SYMBOLS = {"WAIT": "!", "ASKS": "?", "DONE": "+", "BUSY": "~", "JOBS": "&"}
+LEGEND = {"WAIT": "wait", "ASKS": "asks", "DONE": "done", "BUSY": "busy", "JOBS": "jobs"}
+# Rows and tabs use the same two styles: HERE is the agent and the tab that you
+# are on, CURSOR is where the keyboard is.
+GREY, HERE, CURSOR = "90", "1;30;42", "1;7"
+ON_TABS = "tabs"  # the cursor value when it is on the tabs, above the list
+ROW_WIDTH = SIDEBAR_WIDTH - 1
+# The tabs: name, and the states it shows. "Recent" shows all agents of all
+# hosts by last change of state, so a visit does not move a row there either.
+TABS = {"Recent": None, "Need": ("WAIT", "ASKS", "DONE"), "Busy": ("BUSY",), "Jobs": ("JOBS",), "All": None}
+
+
+def cut(text, width):
+    return text if len(text) <= width else text[:max(0, width - 2)] + ".."
+
+
+def short(name, width):
+    """Cut in the middle: names often differ only at the end, as with "-2"."""
+    return name if len(name) <= width else name[:width - 5] + ".." + name[-3:]
+
+
+def short_host(host):
+    """The shortest start of the name that no other host has, at least 3."""
+    others = [h for h in hosts() if h != host]
+    return next((host[:n] for n in range(3, len(host)) if not any(h.startswith(host[:n]) for h in others)), host)
+
+
+def position(r):
+    return (r["session"].lower(), r["session"], *map(int, r["index"].split(".")))
+
+
+def needs_you(r, offline):
+    return r["state"] in ("WAIT", "ASKS", "DONE") and r["host"] not in offline
+
+
+def key_of(r):
+    return f"{r['host']}|{r['pane']}"
+
+
+def find_place(rows, window, session):
+    """The pane that a local window shows: the active pane, or the pane that
+    was active before the sidebar got the focus. In an ssh-HOST session it is
+    the pane that the remote client shows."""
+    for host in hosts():
+        if session == remote_session(host):
+            viewing = (cached(host) or {}).get("viewing")
+            return next((r for r in rows if r["host"] == host and r["pane"] == viewing), None)
+    here = [r for r in rows if r["host"] == LOCAL and r["window"] == window]
+    return max(here, key=lambda r: (r["active"], r["last"], r["id"] is not None), default=None)
+
+
+def find_current(rows, window, session):
+    r = find_place(rows, window, session)
+    return key_of(r) if r and r["id"] else None
+
+
+def next_agent(rows, offline, current):
+    """Cycle through the agents that need the user, newest first, so that an
+    old unanswered dialog cannot hide the others."""
+    waiting = sorted((r for r in rows if needs_you(r, offline)), key=lambda r: -r["since"])
+    at = next((i for i, r in enumerate(waiting) if key_of(r) == current), -1)
+    return next((r for r in waiting[at + 1:] + waiting[:max(at, 0)] if key_of(r) != current), None)
+
+
+def agent_line(r, offline, current, cursor, flat=False):
+    key = key_of(r)
+    symbol = SYMBOLS.get(r["state"], " ")
+    name = short(r["session"], 13)
+    if flat and r["host"] != LOCAL:  # no host header above this row
+        host = short_host(r["host"])[:8]
+        name = short(r["session"], 13 - len(host)) + "@" + host
+    rest = f"{name} {r['title']}"[:27]
+    when = f"{age(r['since']):>4}"
+    whole = CURSOR if key == cursor else HERE if key == current else GREY if r["host"] in offline else None
+    if whole:
+        mark = "*" if key == cursor else ">" if key == current else " "
+        return [(whole, f"{mark}{symbol} {rest:<27} {when}")]
+    return [("", " "), (TAGS.get(r["state"], ""), symbol), ("", " "), ("1" if symbol != " " else "", name),
+            ("", f"{rest[len(name):]:<{27 - len(name)}} "), (GREY, when)]
+
+
+def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="All"):
+    """The scrolling part, as (kind, host or key, needs you, segments)."""
+    def is_old(r):
+        return (r["state"] in ("IDLE", "JOBS") and key_of(r) != current
+                and time.time() - max(r["since"], r["read"]) >= OLD)
+
+    def fold(old):
+        jobs = sum(r["state"] == "JOBS" for r in old)
+        text = f"- {len(old)} older than 2w (a: hide)" if show_old else (
+            f"+ {len(old)} older than 2w" + (f", {jobs} & jobs" if jobs else "") + " (a: show)")
+        return ("fold", None, False, [(GREY, "   " + text)])
+
+    if tab != "All":
+        order = [LOCAL, *hosts()]
+        chosen = [r for r in rows if r["id"] and r["host"] in order
+                  and (r["state"] in TABS[tab] and r["host"] not in offline if TABS[tab] else True)]
+        chosen.sort(key=(lambda r: -r["since"]) if tab == "Recent" else
+                    (lambda r: (order.index(r["host"]), position(r))))
+        old = [r for r in chosen if tab == "Recent" and is_old(r)]
+        lines = [("agent", key_of(r), needs_you(r, offline), agent_line(r, offline, current, cursor, flat=True))
+                 for r in chosen if show_old or r not in old]
+        empty = ("No agents. C-n starts one." if not any(r["id"] for r in rows) else
+                 {"Need": "Nothing needs you.", "Busy": "No agent is busy.", "Jobs": "No background jobs."}.get(tab, ""))
+        lines = lines + ([fold(old)] if old else []) or [("blank", None, False, [(GREY, "  " + empty)])]
+        # A host that was online today is on top: its agents can need the user.
+        down = [("host", h, False, [("1;35", cut(f"{h} OFFLINE" + (f" {age(at)}" if at else "") + ": click to connect", ROW_WIDTH))])
+                for h, at in offline.items() if h in order]
+        lately = [line for line in down if time.time() - offline[line[1]] < 86400]
+        return lately + lines + [line for line in down if line not in lately]
+
+    lines = []
+    for host in [LOCAL, *hosts()]:
+        mine = sorted((r for r in rows if r["host"] == host and r["id"]), key=position)
+        if lines:
+            lines.append(("blank", None, False, []))
+        head = f"{host} ({len(mine)})" if mine else host
+        note, seen_at = "", offline.get(host)
+        if host in offline:
+            note = f"OFFLINE, {age(seen_at)} old" if seen_at else "OFFLINE, no data"
+        else:
+            note = "+ new"
+        lines.append(("host", host, False, [("1", cut(head, 34 - len(note))),
+                                            ("1;35" if host in offline else GREY, note.rjust(ROW_WIDTH - len(cut(head, 34 - len(note)))))]))
+        if host in offline and time.time() - seen_at > 86400:
+            continue
+        old = [r for r in mine if is_old(r)]
+        for r in mine:
+            if show_old or r not in old:
+                lines.append(("agent", key_of(r), needs_you(r, offline), agent_line(r, offline, current, cursor)))
+        if old:
+            lines.append(fold(old))
+    return lines
+
+
+def tab_labels(rows, offline):
+    """(name, label, first column, last column) of each tab in the first row."""
+    online = [r for r in rows if r["id"] and r["host"] not in offline]
+    labels = {t: f"{t} {sum(r['state'] in states for r in online)}" if states else t for t, states in TABS.items()}
+    gap = 2 if sum(map(len, labels.values())) + 2 * (len(labels) - 1) <= ROW_WIDTH else 1
+    column, out = 1, []
+    for name, label in labels.items():
+        out.append((name, label, column, column + len(label) - 1))
+        column += len(label) + gap
+    return out
+
+
+def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_old=False, tab="All",
+                  lost=0, closing=None):
+    """The complete screen as (kind, target, needs you, segments) per row, and
+    the corrected scroll offset."""
+    lines = sidebar_list(rows, offline, current, cursor, show_old, tab)
+    if lost:
+        lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
+                 ("blank", None, False, []), *lines]
+    space = max(1, height - 9)
+    top = max(0, min(top, len(lines) - space))
+    urgent_states = {r["state"] for r in rows if needs_you(r, offline)}
+    loud = TAGS[min(urgent_states, key=ORDER.index, default="DONE")]
+
+    def overflow(mark, hidden, where):
+        agents = [line for line in hidden if line[0] == "agent"]
+        if not agents:
+            return ("blank", None, False, [])
+        urgent = sum(line[2] for line in agents)
+        return ("page", -1 if mark == "^" else 1, False,
+                [(GREY, f"{mark} {len(agents)} {where}")] + ([(GREY, ", "), (loud, f"{urgent} NEEDS YOU")] if urgent else []))
+
+    head, at = [], 1
+    for name, label, first, last in tab_labels(rows, offline):
+        attention = loud.replace(";7", "") if name == "Need" and urgent_states else ""
+        selected = CURSOR if cursor == ON_TABS else HERE
+        head += [("", " " * (first - at)), (selected if name == tab else attention, label)]
+        at = last + 1
+    frame = [("tabs", None, False, head), overflow("^", lines[:top], "above")]
+    shown = lines[top:top + space]
+    frame += shown + [("blank", None, False, [])] * (space - len(shown))
+    frame.append(overflow("v", lines[top + space:], "below"))
+    if cursor == ON_TABS:
+        about, kind, prefix, empty = None, "", "", f"Tab: {tab}"
+        helps = "h/l or arrows: change tab", "j or enter: to the list  esc back"
+    elif cursor:
+        about = next((r for r in rows if key_of(r) == cursor), None)
+        kind, prefix, empty = "agent", "", ""
+        helps = "j/k move enter go esc back ? help", "r reply  d close  x dismiss  n new"
+    else:
+        about = next_agent(rows, offline, current)
+        kind, prefix, empty = "next", "Next: ", "Nothing else needs you."
+        if offline:
+            empty = cut(f"Nothing else ({', '.join(offline)} offline)", ROW_WIDTH)
+        helps = "F8 focus  F9 next  C-s f next tab", "C-s: s find  Space back  n new"
+    if about:
+        text = detail_text(about)
+        wrapped = textwrap.wrap(text, ROW_WIDTH - 2) or [""]
+        detail = [f"{prefix}{short(place(about), 17)}  {about['state']}  {age(about['since'])}", "  " + wrapped[0],
+                  "  " + cut(" ".join(wrapped[1:]), ROW_WIDTH - 2)]
+    else:
+        detail = [empty, "", ""]
+    if closing and about:
+        busy = "It is BUSY. " if about["state"] == "BUSY" else ""
+        detail = [f"Close {short(place(about), 27)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
+    frame += [(kind if about else "blank", cursor, False, [("1;31" if closing and i == 0 else "1" if i == 0 else "", text)]) for i, text in enumerate(detail)]
+    frame += [("blank", None, False, [(GREY, text)]) for text in helps]
+    frame.append(("blank", None, False, [part for state, word in LEGEND.items()
+                                         for part in ((TAGS[state], SYMBOLS[state]), ("", f" {word} "))]))
+    return frame[:height], top
+
+
+def sidebar_pane(window):
+    for line in tmux("list-panes", "-t", window, "-F", "#{pane_id} #{pane_active} #{@agents_role}").stdout.splitlines():
+        pane, active, role = (line.split(" ") + [""])[:3]
+        if role == "sidebar":
+            return pane, active == "1"
+    return None, False
+
+
+def ensure_sidebar(window):
+    """Add the sidebar to a window, or refresh it. tmux hooks call this on
+    each session, window or pane change. "all" adds it to each window that has
+    none, so that panes do not resize when the user first goes there."""
+    if tmux("show-options", "-gqv", "@agents_sidebar").stdout.strip() != "on":
+        return
+    if window == "all":
+        for w in tmux("list-windows", "-a", "-F", "#{window_id}").stdout.split():
+            if not sidebar_pane(w)[0]:
+                ensure_sidebar(w)
+        return
+    if not re.fullmatch(r"@\d+", window):
+        return
+    private(CACHE)
+    with open(CACHE / "sidebar.lock", "w") as lock:  # two hooks can fire for one change
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pane, _ = sidebar_pane(window)
+        if pane:
+            tmux("send-keys", "-t", pane, "C-r")
+            return
+        width, _, zoomed = tmux("display-message", "-p", "-t", window,
+                                "#{window_width} #{window_zoomed_flag}").stdout.strip().partition(" ")
+        if not width:  # the window closed before its hook ran
+            return
+        if int(width) < SIDEBAR_MIN_WINDOW or zoomed == "1":
+            return
+        pane = tmux("split-window", "-dfhb", "-l", str(SIDEBAR_WIDTH), "-t", window, "-P", "-F", "#{pane_id}",
+                    shlex.join([ME, "sidebar-run"])).stdout.strip()
+        if not pane:
+            return
+        tmux("set-option", "-p", "-t", pane, "@agents_role", "sidebar")
+        tmux("set-option", "-p", "-t", pane, "allow-passthrough", "all")  # for notifications
+
+
+def toggle_sidebar(client):
+    window = tmux("display-message", "-p", *(["-c", client] if client else []), "#{window_id}").stdout.strip()
+    pane, active = sidebar_pane(window)
+    if not pane:
+        tmux("set-option", "-g", "@agents_sidebar", "on")
+        ensure_sidebar(window)
+        ensure_sidebar("all")
+        if not sidebar_pane(window)[0]:
+            say(client, f"this window is too narrow for the sidebar ({SIDEBAR_MIN_WINDOW} columns). Use C-s s")
+    elif active:
+        leave_sidebar(window)
+    else:
+        # To select a pane ends the zoom of another one. leave_sidebar restores it.
+        zoomed = tmux("display-message", "-p", "-t", window, "#{window_zoomed_flag}").stdout.strip()
+        tmux("set-option", "-w", "-t", window, "@agents_zoomed", zoomed)
+        tmux("select-pane", "-t", pane)
+
+
+def leave_sidebar(window):
+    tmux("select-pane", "-l", "-t", window)
+    if tmux("show-options", "-wqv", "-t", window, "@agents_zoomed").stdout.strip() == "1":
+        tmux("set-option", "-wu", "-t", window, "@agents_zoomed")
+        tmux("resize-pane", "-Z", "-t", window)
+
+
+def next_tab(client):
+    pane, _ = sidebar_pane(client_window(client)[0])
+    if pane:
+        tmux("send-keys", "-t", pane, "Tab")
+    else:
+        toggle_sidebar(client)
+
+
+def hide_sidebars(client):
+    say(client, "sidebar hidden and notifications off. F8 shows it again")
+    tmux("set-option", "-g", "@agents_sidebar", "off")
+    own = os.environ.get("TMUX_PANE")
+    panes = [line.split(" ")[0] for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{@agents_role}")
+             .stdout.splitlines() if line.endswith(" sidebar")]
+    for pane in sorted(panes, key=lambda p: p == own):  # this pane last
+        tmux("kill-pane", "-t", pane)
+
+
+def split_keys(data):
+    """Whole keys, so that no part of an unknown key acts as a command. Pasted
+    text is not a command either. Return the keys, and what to put before the
+    next read if the paste is not complete."""
+    start, end = "\x1b[200~", "\x1b[201~"
+    rest = start + data[-len(end):] if data.rfind(start) > data.rfind(end) else ""
+    data = re.sub(r"\x1b\[200~.*?(\x1b\[201~|$)", "", data, flags=re.S)
+    return rest, re.findall(r"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO.|\x1b[^\x1b\[]|[\s\S]", data)
+
+
+class Sidebar:
+    def __init__(self):
+        self.pane = os.environ["TMUX_PANE"]
+        self.rows, self.offline, self.top, self.show_old, self.tab = [], {}, 0, False, next(iter(TABS))
+        self.current, self.cursor, self.focused, self.shown = None, None, False, False
+        self.window = self.session = ""
+        self.fixed_for = self.view_time = self.drawn_size = None
+        self.frame, self.drawn = [], []
+        self.lost = 0
+        self.closing = None  # (key, agent id, time of the question)
+        self.row = 0  # the place of the cursor in the list
+        self.quiet_until = self.wait_until = 0
+
+    # -- data
+
+    def load(self):
+        """Take the shared view. Return False if it did not change."""
+        with contextlib.suppress(FileNotFoundError, ValueError, KeyError):
+            stamp = VIEW.stat().st_mtime_ns
+            if stamp == self.view_time:
+                return False
+            view = json.loads(VIEW.read_text())
+            self.rows, self.offline = view["rows"], view["offline"]
+            self.top, self.show_old, self.tab = view["top"], view["show_old"], view["tab"]
+            self.lost = view["lost"]
+            self.view_time = stamp
+        self.current = find_current(self.rows, self.window, self.session)
+        return True
+
+    def save(self):
+        view = {"rows": self.rows, "offline": self.offline, "top": self.top, "show_old": self.show_old,
+                "tab": self.tab, "lost": self.lost}
+        with contextlib.suppress(FileNotFoundError, ValueError):
+            if json.loads(VIEW.read_text()) == view:
+                return
+        write_atomic(VIEW, view)
+        self.view_time = VIEW.stat().st_mtime_ns
+
+    def refresh(self):
+        """Return False when the sidebar is the only pane left in its window."""
+        info = tmux("display-message", "-p", "-t", self.pane,
+                    "#{window_panes} #{window_width} #{&&:#{window_active},#{session_attached}} #{pane_active} "
+                    "#{window_id} #{session_name}").stdout.split(maxsplit=5)
+        if len(info) != 6 or info[0] == "1":
+            return False
+        # Closing or resizing panes can change this width. Correct it once per
+        # layout, so that a manual resize stays.
+        if os.get_terminal_size().columns != SIDEBAR_WIDTH and self.fixed_for != info[:2]:
+            tmux("resize-pane", "-t", self.pane, "-x", str(SIDEBAR_WIDTH))
+        self.fixed_for = info[:2]
+        self.window, self.session = info[4], info[5].strip()
+        before = (self.current, self.shown)
+        self.shown = info[2] == "1"
+        self.load()
+        if self.shown or not self.rows:
+            refresh_in_background()
+            self.rows, self.offline = snapshot()
+            self.lost = sum(a["why"] == "restart" for _, _, a in lost_agents())
+        if self.shown and (fresh := news(self.rows, self.offline)):
+            sys.stdout.write(notification(fresh))
+            sys.stdout.flush()
+        self.current = find_current(self.rows, self.window, self.session)
+        self.focus(info[3] == "1")
+        if self.shown:
+            if before != (self.current, True):
+                self.scroll_to(self.current)
+            self.save()
+        return True
+
+    def focus(self, focused):
+        keys = self.keys()
+        if not focused:
+            self.cursor = self.closing = None
+        elif not self.focused:
+            self.cursor = self.current if self.current in keys else next(iter(keys), ON_TABS)
+        elif self.cursor not in [ON_TABS, *keys]:
+            # The agent left this tab. Stay at the same place, and for a moment
+            # ignore keys that were meant for that agent.
+            self.cursor, self.closing = keys[min(self.row, len(keys) - 1)] if keys else ON_TABS, None
+            self.wait_until = time.time() + 1
+        if self.cursor in keys:
+            self.row = keys.index(self.cursor)
+        self.focused = focused
+
+    # -- view
+
+    def lines(self):
+        return sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab)
+
+    def keys(self):
+        return [target for kind, target, _, _ in self.lines() if kind == "agent"]
+
+    def space(self):
+        return max(1, os.get_terminal_size().lines - 9)
+
+    def scroll_to(self, key):
+        at = next((i + 2 * bool(self.lost) for i, line in enumerate(self.lines()) if line[0] == "agent" and line[1] == key), None)
+        if at is not None:
+            # At the edge, show one line more: at the top it is the host name.
+            self.top = min(max(self.top, at - self.space() + 2), max(0, at - 1))
+
+    def scroll(self, rows):
+        self.top = max(0, min(self.top + rows, len(self.lines()) + 2 * bool(self.lost) - self.space()))
+        self.save()
+
+    def draw(self):
+        """Write only the rows that changed, as one synchronized update."""
+        size = os.get_terminal_size()
+        self.frame, self.top = sidebar_frame(self.rows, self.offline, size.lines, self.top,
+                                             self.current, self.cursor, self.show_old, self.tab,
+                                             self.lost, self.closing)
+        out = []
+        for _, _, _, segments in self.frame:
+            left, text = size.columns - 1, ""
+            for style, part in segments:
+                text += f"\x1b[0;{style or 0}m{part[:left]}"
+                left -= len(part[:left])
+            out.append(text)
+        if size != self.drawn_size:
+            self.drawn, self.drawn_size = [None] * len(out), size
+        changed = "".join(f"\x1b[{i + 1};1H{new}\x1b[0m\x1b[K" for i, (new, old) in enumerate(zip(out, self.drawn))
+                          if new != old)
+        if changed:
+            sys.stdout.write(f"\x1b[?2026h{changed}\x1b[?2026l")
+            sys.stdout.flush()
+            self.drawn = out
+
+    # -- actions
+
+    def client(self):
+        return latest_client("-t", tmux("display-message", "-p", "-t", self.pane, "#{session_id}").stdout.strip())
+
+    def back(self):
+        if tmux("display-message", "-p", "-t", self.pane, "#{pane_active}").stdout.strip() == "1":
+            leave_sidebar(self.window)
+
+    def start(self, *args):
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, env={**os.environ, "AGENTS_CLIENT": self.client()})
+
+    def popup(self, *args):
+        client = self.client()
+        self.start("tmux", "display-popup", "-c", client, "-e", f"AGENTS_CLIENT={client}", "-w", "80%", "-h", "80%", "-E",
+                   shlex.join([ME, *args]))
+        self.quiet_until = time.time() + 0.6  # keys typed before it opens are not commands
+
+    def select_tab(self, name):
+        self.tab, self.top = name, 0
+        if self.focused and self.cursor != ON_TABS:
+            self.focused = False  # so that the cursor starts again in the new list
+            self.focus(True)
+        self.closing = None
+        self.save()
+
+    def activate(self, kind, target, column=0):
+        if kind == "agent" and target:
+            host = target.partition("|")[0]
+            if host in self.offline:
+                self.connect(host)
+            else:
+                self.back()
+                self.start(ME, "go", target)
+        elif kind == "next":
+            self.start(ME, "next")
+        elif kind == "host" and target in self.offline:
+            self.connect(target)
+        elif kind == "host" and column > ROW_WIDTH - 6:
+            self.popup("new", target)
+        elif kind == "restore":
+            self.popup("restore")
+        elif kind == "tabs":
+            for name, _, first, last in tab_labels(self.rows, self.offline):
+                if first <= column <= last:
+                    self.select_tab(name)
+        elif kind == "fold":
+            self.show_old = not self.show_old
+            self.save()
+        elif kind == "page":
+            self.scroll(target * (self.space() - 2))
+
+    def connect(self, host):
+        say(self.client(), f"connecting to {host} ...")
+        self.start(ME, "connect", "--tell", host)
+
+    def close(self):
+        key, agent, _ = self.closing
+        self.closing = None
+        problem = close_agent(key, agent)
+        if problem:
+            say(self.client(), problem)
+        return self.refresh()
+
+    def move(self, step):
+        """One row up or down. The tabs are the row above the first agent."""
+        rows = [ON_TABS, *self.keys()]
+        if self.cursor in rows:
+            self.cursor = rows[max(0, min(len(rows) - 1, rows.index(self.cursor) + step))]
+            self.row = max(0, rows.index(self.cursor) - 1)
+            if self.cursor == ON_TABS:
+                self.scroll(-self.top)
+            else:
+                self.scroll_to(self.cursor)
+
+    def press(self, key):
+        if key == "\x12":  # from ensure_sidebar
+            return self.refresh()
+        now, on_agent = time.time(), self.cursor if self.cursor != ON_TABS else None
+        if now < self.quiet_until or now < self.wait_until and key in ("\r", "x", "d", "r"):
+            return True
+        if self.closing:
+            # A "y" right after the "d" is a typed word and not an answer.
+            if key == "y" and self.closing[0] == on_agent and now - self.closing[2] > 0.4:
+                return self.close()
+            self.closing = None
+            return True
+        mouse = re.fullmatch(r"\x1b\[<(\d+);(\d+);(\d+)M", key)
+        if mouse:
+            button, column, row = int(mouse[1]), int(mouse[2]), int(mouse[3]) - 1
+            if button in (64, 65):
+                self.scroll(-3 if button == 64 else 3)
+            elif button == 0 and row < len(self.frame):
+                self.activate(*self.frame[row][:2], column)
+        elif key in ("j", "k", "\x1b[A", "\x1b[B"):
+            self.move(1 if key in ("j", "\x1b[B") else -1)
+        elif key == "\r" and self.cursor == ON_TABS:
+            self.move(1)
+        elif key == "\r":
+            self.activate("agent", self.cursor)
+        elif key == "x" and on_agent:
+            mark_read(on_agent, dismiss=True)
+            alive = self.refresh()
+            self.wait_until = 0  # the user removed the row, so the next key is for the next row
+            return alive
+        elif key == "a":
+            self.activate("fold", None)
+        elif key in ("\t", "l", "\x1b[C", "\x1b[Z", "h", "\x1b[D"):
+            names, step = list(TABS), 1 if key in ("\t", "l", "\x1b[C") else -1
+            self.select_tab(names[(names.index(self.tab) + step) % len(names)])
+        elif key in "12345":
+            self.select_tab(list(TABS)[int(key) - 1])
+        elif key == "n":
+            self.popup("new", *([on_agent.partition("|")[0]] if on_agent else []))
+        elif key == "/":
+            self.popup("pick")
+        elif key == "o":
+            host = (on_agent or "").partition("|")[0]
+            self.popup("do", *([host] if host in hosts() else []))
+        elif key == "?":
+            self.popup("keys")
+        elif key in ("\x1b[5~", "\x1b[6~"):
+            self.activate("page", -1 if key == "\x1b[5~" else 1)
+        elif key == "q":
+            hide_sidebars(self.client())
+        elif key == "\x1b":
+            self.back()
+        elif key == "r" and on_agent:
+            self.popup("reply", on_agent)
+        elif key == "d" and on_agent:
+            agent = next((r["id"] for r in self.rows if key_of(r) == on_agent), None)
+            host = on_agent.partition("|")[0]
+            if host in self.offline:
+                say(self.client(), f"{host} is offline, so this agent cannot be closed")
+            elif agent:
+                self.closing = (on_agent, agent, now)
+        return True
+
+    def run(self):
+        resized, wake = os.pipe()
+        os.set_blocking(wake, False)
+        signal.set_wakeup_fd(wake)
+        signal.signal(signal.SIGWINCH, lambda *_: None)
+        saved = termios.tcgetattr(0)
+        tty.setraw(0)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?7l")
+        try:
+            alive, rest = self.refresh(), ""
+            while alive:
+                self.draw()
+                ready = select.select([0, resized], [], [], 3 if self.shown else 1)[0]
+                if resized in ready:
+                    os.read(resized, 64)
+                if 0 in ready:
+                    data = os.read(0, 1024)
+                    if not data:
+                        return
+                    rest, keys = split_keys(rest + data.decode(errors="ignore"))
+                    # Several hooks can fire for one switch. One refresh is enough.
+                    for i, key in enumerate(keys):
+                        if key != "\x12" or "\x12" not in keys[i + 1:]:
+                            alive = alive and self.press(key)
+                elif self.shown or resized in ready:
+                    alive = self.refresh()
+                else:
+                    self.load()
+        finally:
+            sys.stdout.write("\x1b[?7h\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+
+# ---- navigation ------------------------------------------------------------
+
+def remote_session(host):
+    return "ssh-" + re.sub(r"[.:@]", "-", host)
+
+
+def attach(host, pane=""):
+    """Runs inside the local ssh-HOST session: a tmux client on the remote."""
+    while True:
+        target = (f"tmux select-window -t '{pane}' \\; select-pane -t '{pane}' && "
+                  f"exec tmux -u attach -t \"$(tmux display-message -p -t '{pane}' '#{{session_id}}')\"; ") if pane else ""
+        script = PATH_PREFIX + f'mkdir -p "$HOME/.cache/agents"; tty > "{CLIENT_FILE}"; {target}exec tmux -u attach'
+        code = subprocess.call(ssh(host, "-o", "ControlMaster=auto", "-o", "ControlPersist=yes", "-tt")
+                               + ["sh -c " + shlex.quote(script)])
+        if code == 0:
+            return
+        # A dropped connection leaves the remote app's terminal modes on.
+        sys.stdout.write("\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h")
+        try:
+            input(f"\r\n{host}: connection closed. Enter = reconnect, Ctrl-C = close. ")
+        except (KeyboardInterrupt, EOFError):
+            return
+        pane = ""
+
+
+def client_window(client):
+    """The window id and the session name that the client shows."""
+    out = tmux("display-message", "-p", *(["-c", client] if client else []), "#{window_id} #{session_name}").stdout
+    window, _, session = out.strip().partition(" ")
+    return window, session
+
+
+# The history holds places as "host|pane", newest first. tmux has its own last
+# session, but all remote agents share one local session, so it cannot go back
+# from one remote agent to another.
+
+def history():
+    try:
+        return json.loads(HISTORY.read_text())["places"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return []
+
+
+def visit(key, windows=None):
+    """Put a place first. A move between panes of one window is not a jump."""
+    private(CACHE)
+    with open(CACHE / "history.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = history()
+        same = windows and old and old[0] in windows and key in windows and windows[old[0]] == windows[key]
+        new = [key] + [k for k in (old[1:] if same else old) if k != key]
+        if new[:50] != old:
+            write_atomic(HISTORY, {"places": new[:50]})
+
+
+def settle(rows, client):
+    """Record where the client is now, also when it moved without this tool."""
+    r = find_place(rows, *client_window(client))
+    if r:
+        visit(key_of(r), {key_of(x): (x["host"], x["window"]) for x in rows})
+
+
+def session_changed(window, client):
+    ensure_sidebar(window)
+    # A jump of our own records its target itself, and the data about the
+    # remote client can still be old at this moment.
+    with contextlib.suppress(FileNotFoundError):
+        if time.time() - HISTORY.stat().st_mtime < 2:
+            return
+    settle(snapshot()[0], client)
+
+
+def set_viewing(host, pane):
+    """Record what our client on the host shows, before the next poll."""
+    data = cached(host)
+    if data:
+        write_atomic(cache_file(host), {**data, "viewing": pane})
+
+
+def go_back(client):
+    rows, offline = snapshot()
+    settle(rows, client)
+    there = {key_of(r) for r in rows if r["host"] not in offline}
+    target = next((k for k in history()[1:] if k in there), None)
+    if target:
+        go(target, client)
+    else:
+        tmux("switch-client", *(["-c", client] if client else []), "-l")
+
+
+def go(key, client):
+    host, pane = find(key)
+    settle(snapshot()[0], client)
+    mark_read(key)
+    to_client = ["-c", client] if client else []
+    # Prepare the sidebar before the switch, so that no pane resizes in view.
+    if host == LOCAL:
+        window = tmux("display-message", "-p", "-t", pane, "#{window_id}").stdout.strip()
+        if not sidebar_pane(window)[0]:
+            ensure_sidebar(window)
+        visit(key)
+        return tmux("switch-client", *to_client, "-t", pane)
+    name = remote_session(host)
+    command = shlex.join([ME, "attach", host, pane])
+    if tmux("has-session", "-t", f"={name}").returncode != 0:
+        size = tmux("display-message", "-p", *to_client, "#{client_width} #{client_height}").stdout.split()
+        size = ["-x", size[0], "-y", size[1]] if len(size) == 2 else []
+        ssh_pane = tmux("new-session", "-dP", "-F", "#{pane_id}", *size, "-s", name, command).stdout.strip()
+        # Keys go straight to the remote tmux, as after F12.
+        for option, value in {
+            "@agents_pane": ssh_pane, "prefix": "None", "key-table": "off", "status": "off",
+        }.items():
+            tmux("set-option", "-t", f"={name}:", option, value)
+        ensure_sidebar(tmux("display-message", "-p", "-t", f"={name}:", "#{window_id}").stdout.strip())
+    else:
+        switched = on(host, PATH_PREFIX + f'tmux switch-client -c "$(cat "{CLIENT_FILE}")" -t \'{pane}\'', timeout=4)
+        if switched.returncode != 0:  # the ssh client is gone: start it again
+            ssh_pane = tmux("show-options", "-v", "-t", f"={name}:", "@agents_pane").stdout.strip()
+            if not ssh_pane or tmux("respawn-pane", "-k", "-t", ssh_pane, command).returncode != 0:
+                say(client, f"session {name} is not usable, close it and try again")
+                return
+    set_viewing(host, pane)
+    visit(key)
+    tmux("switch-client", *to_client, "-t", f"={name}")
+    ensure_sidebar(tmux("display-message", "-p", "-t", f"={name}:", "#{window_id}").stdout.strip())
+
+
+def go_left(client, pane):
+    """C-h in an ssh-HOST session. The remote tmux moves between its own panes,
+    but only this one can move on to the sidebar."""
+    session = tmux("display-message", "-p", "-t", pane, "#{session_name}").stdout.strip()
+    host = next((h for h in hosts() if remote_session(h) == session), None)
+    at_edge = "#{&&:#{pane_at_left},#{!=:#{m/r:^n?vim$,#{pane_current_command}},1}}"
+    script = PATH_PREFIX + f'tmux display-message -p -c "$(cat "{CLIENT_FILE}")" "{at_edge}"'
+    sidebar = sidebar_pane(tmux("display-message", "-p", "-t", pane, "#{window_id}").stdout.strip())[0]
+    if host and sidebar and on(host, script, timeout=2).stdout.strip() == "1":
+        tmux("select-pane", "-t", sidebar)
+    else:
+        tmux("send-keys", "-t", pane, "C-h")
+
+
+def go_next(client):
+    rows, offline = snapshot()
+    target = next_agent(rows, offline, find_current(rows, *client_window(client)))
+    if target:
+        go(key_of(target), client)
+    else:
+        say(client, "nothing else needs you" + (f" ({', '.join(offline)} offline)" if offline else ""))
+
+
+def pick(client):
+    """Shows cached data at once, then connects and reloads: the user is
+    present to approve a prompt, but a host that is down must not block."""
+    me = shlex.quote(ME)
+    result = subprocess.run(
+        ["fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--exact", "--reverse", "--track", EARLY_ENTER,
+         "--prompt=agents> ",
+         "--header=enter: go | ctrl-x: dismiss | ctrl-o: helpers for host | ctrl-t: all panes | ctrl-r: refresh, agents only",
+         "--preview", f"{me} preview {{1}}", "--preview-window=down,60%,follow",
+         "--bind", f"load:unbind(load)+reload-sync({me} connect >/dev/null; {me} list)",
+         "--bind", f"ctrl-r:reload({me} refresh; {me} list)",
+         "--bind", f"ctrl-t:reload({me} list --all)",
+         "--bind", f"ctrl-x:execute-silent({me} dismiss {{1}})+reload({me} list)",
+         "--expect=ctrl-o"],
+        input="\n".join(table(client=client)), text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.split("\n")
+    if result.returncode != 0 or len(lines) < 2 or not lines[1]:
+        return
+    key = lines[1].split("\t")[0]
+    host = key.partition("|")[0]
+    if lines[0] == "ctrl-o":
+        helper(None if host == LOCAL else host)
+    elif key.endswith("|") or (host != LOCAL and not connect(host)):
+        print(f"{host}: not connected. Check the network, then run: ssh {host}")
+        pause()
+    else:
+        go(key, client)
+
+
+def preview(key):
+    if key.endswith("|"):
+        return print("Not connected.")
+    host, pane = find(key)
+    print(on(host, PATH_PREFIX + f"tmux -u capture-pane -ep -t '{pane}'").stdout.rstrip())
+
+
+# ---- new agent -------------------------------------------------------------
+
+# An Enter that the user types before fzf has started arrives as ctrl-j.
+EARLY_ENTER = "--bind=ctrl-j:accept"
+
+
+def ask(*options, lines=()):
+    """Run fzf. Return the typed text, the key and the selected line, or None
+    if the user cancels."""
+    result = subprocess.run(["fzf", "--reverse", "--print-query", EARLY_ENTER, *options], input="\n".join(lines),
+                            text=True, stdout=subprocess.PIPE)
+    if result.returncode > 1:  # 1 = no line matches, which is a valid answer
+        return None
+    return (result.stdout.split("\n") + ["", "", ""])[:3]
+
+
+def shell_path(path):
+    """Quote a path for sh, but let the remote shell expand ~/."""
+    return '"$HOME"/' + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+
+
+def folders(host):
+    """~/code first, as the default. Then folders of known agents, newest first,
+    then the rest of ~/code."""
+    home, *names = on(host, 'echo "$HOME"; cd "$HOME/code" 2>/dev/null && ls -d */').stdout.splitlines() or [""]
+    rows = sorted((r for r in snapshot()[0] if r["host"] == host and r["id"] and r["cwd"]), key=lambda r: -r["since"])
+    count = {}
+    for r in rows:
+        path = r["cwd"]
+        if path.startswith(home + "/"):
+            path = "~/" + path[len(home) + 1:]
+        if path.startswith("~/code/"):
+            path = "/".join(path.split("/")[:3])
+        count[path] = count.get(path, 0) + 1
+    everywhere = "~/code"
+    count.pop(everywhere, None)
+    names = [f"~/code/{n.rstrip('/')}" for n in names]
+    return ([f"{everywhere}\tall projects, no 1Password scope"]
+            + [f"{path}\t{n} agent{'s' if n > 1 else ''}" for path, n in count.items()]
+            + [f"{path}\t" for path in names if path not in count])
+
+
+def session_name(text, taken):
+    """A valid and free session name, or "" if nothing is left of the text."""
+    name = re.sub(r"[^A-Za-z0-9_-]", "-", text.strip()).lstrip("-")[:40]
+    if not name or name.startswith("ssh-") or name == "agents-helper":
+        return ""
+    return next(n for n in [name, *(f"{name}-{i}" for i in range(2, 999))] if n not in taken)
+
+
+def why_changed(typed, name, taken):
+    if name == typed:
+        return ""
+    return (f'"{typed}" is taken. New name: {name}' if typed in taken else
+            f"Only letters, digits, - and _ are valid. New name: {name}")
+
+
+def choose_folder(host, query=""):
+    """Screen 1. Return (host, folder), or None if the user cancels."""
+    machines, note = [*hosts(), LOCAL], ""
+    while True:
+        print(f"Connecting to {host} ...", flush=True)
+        up = host == LOCAL or connect(host)
+        bar = "  ".join(f"[{m}]" if m == host else m for m in machines)
+        if not up:
+            note = f"{host}: OFFLINE. tab: other machine | ctrl-r: retry"
+        answer = ask("--exact", "--no-sort", "--delimiter=\t", "--nth=1", "--tabstop=44", f"--query={query}",
+                     f"--prompt=folder on {host}> ", "--expect=tab,btab,ctrl-r",
+                     f"--header=machine: {bar}\ntab: machine | enter: next | esc: cancel" + (f"\n{note}" if note else ""),
+                     lines=folders(host) if up else [])
+        if answer is None:
+            return None
+        query, key, line = answer
+        note = ""
+        if key in ("tab", "btab"):
+            host = machines[(machines.index(host) + (1 if key == "tab" else -1)) % len(machines)]
+        elif key != "ctrl-r" and up:
+            folder = line.split("\t")[0] or query.strip()
+            if not folder:
+                continue
+            if not folder.startswith(("~/", "/")):
+                folder = "~/code/" + folder
+            if on(host, f"[ -d {shell_path(folder)} ]").returncode == 0:
+                return host, folder
+            note = f"No folder {folder} on {host}"
+
+
+def new_agent(host, client):
+    """Two screens: machine and folder, then name."""
+    host = host or [*hosts(), LOCAL][0]
+    if host != LOCAL and host not in hosts():
+        sys.exit(f"agents: unknown host {host}")
+    query = ""
+    while True:
+        choice = choose_folder(host, query)
+        if not choice:
+            return
+        host, folder = choice
+        listed = on(host, PATH_PREFIX + "tmux list-sessions -F '#{session_name}'")
+        taken = set(listed.stdout.split("\n"))
+        # In a git project each agent gets its own worktree, so that two agents
+        # do not edit the same files. claude makes and removes it.
+        # A folder that is a worktree already is not split again by default.
+        found = on(host, f"cd {shell_path(folder)} && git rev-parse HEAD --path-format=absolute --git-dir --git-common-dir")
+        in_git = found.returncode == 0
+        worktree = in_git and len(set(found.stdout.split()[1:])) == 1
+        if in_git:  # a worktree that exists keeps the changes of an old agent
+            taken |= set(on(host, f'ls "$(cd {shell_path(folder)} && git rev-parse --path-format=absolute --git-common-dir)'
+                                  '/../.claude/worktrees"').stdout.split("\n"))
+        base = folder.rstrip("/").rsplit("/", 1)[-1]
+        name = session_name(base, taken) or "agent"
+        note = why_changed(base, name, taken)
+        if listed.returncode != 0 and host != LOCAL:
+            note = "tmux is not running there. The Keychain can be locked: use C-s A, unlock"
+        while True:
+            choice = "\nworktree: " + ("[yes]  no" if worktree else "yes  [no]") + "   tab: change" if in_git else ""
+            answer = ask("--disabled", f"--query={name}", "--prompt=name> ", "--info=hidden", "--expect=tab",
+                         f"--header={host}  {folder}{choice}\nenter: start claude | esc: back" + (f"\n{note}" if note else ""))
+            if answer is None:
+                break
+            typed, name = answer[0].strip(), session_name(answer[0], taken)
+            if answer[1] == "tab":
+                name, worktree = typed, in_git and not worktree
+            elif not name:
+                name, note = typed, "This name is empty or reserved"
+            elif name != typed:
+                note = why_changed(typed, name, taken) + ". Enter again to use it"
+            else:
+                key, error = create_agent(host, folder, name, client, worktree)
+                if key:
+                    return go(key, client)
+                note = error
+
+
+def agent_command(options=""):
+    """The shell command of an agent pane. A shell stays when claude ends."""
+    return shlex.quote('exec "$SHELL" -lic ' + shlex.quote(f'{AGENT} {options}; exec "$SHELL" -l'))
+
+
+def create_agent(host, folder, name, client, worktree=False):
+    """Return the key of the new agent, or None and the error."""
+    size = ""
+    if host == LOCAL:  # with the right size at once, the sidebar can be added
+        found = tmux("display-message", "-p", *(["-c", client] if client else []), "#{client_width} #{client_height}")
+        if re.fullmatch(r"\d+ \d+", found.stdout.strip()):
+            size = "-x {} -y {}".format(*found.stdout.split())
+    result = on(host, PATH_PREFIX + f"tmux new-session -dP -F '#{{pane_id}}' {size} -s {shlex.quote(name)} "
+                                    f"-c {shell_path(folder.replace('#', '##'))} "
+                                    + agent_command(f"--worktree {name}" if worktree else ""))
+    pane = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"%\d+", pane):
+        return None, clean(result.stderr) or "tmux did not start the session"
+    if host != LOCAL:
+        refresh(host)
+    return f"{host}|{pane}", ""
+
+
+# ---- restore, close, reply -------------------------------------------------
+
+def restore(everything=False):
+    """Choose lost agents and reopen each in its session, with claude --resume.
+    With everything=True there is no list, and True means that some failed."""
+    for host in [LOCAL, *(h for h in hosts() if connected(h))]:  # to see a new server also when no sidebar runs yet
+        collect(host)
+    lost = lost_agents()  # those that a restart ended come first
+    ended = [x for x in lost if x[2]["why"] == "restart"]
+    if everything:
+        return reopen_all(ended)
+    if not lost:
+        print("No lost or closed agents.")
+        return pause()
+    lines = [f"{i}\t{a['why']:<8} {cut(a['session'], 20):<20} {host:<9} {age(a['since']):>4}  {a['title']}"
+             for host, i, a in lost]
+    result = subprocess.run(
+        ["fzf", "--multi", "--reverse", "--no-sort", "--exact", "--delimiter=\t", "--with-nth=2..", "--prompt=reopen> ",
+         f"--header=enter: reopen selected (all {len(ended)} from the restart are selected)\n"
+         "tab: select | ctrl-a: all | ctrl-d: none | ctrl-x: forget selected | esc: later",
+         "--expect=ctrl-x", "--bind", "ctrl-a:select-all,ctrl-d:deselect-all",
+         "--bind", "load:" + "select+down+" * len(ended) + "first"],
+        input="\n".join(lines), text=True, stdout=subprocess.PIPE)
+    key, *chosen = result.stdout.split("\n")
+    chosen = {line.split("\t")[0] for line in chosen if line}
+    if result.returncode != 0 or not chosen:
+        return
+    picked = [x for x in lost if x[1] in chosen]
+    if key == "ctrl-x":
+        print(f"Forget {len(picked)} agents? You cannot reopen them from here.\n")
+        if input("Type y and Enter to forget. Enter = keep ").strip() == "y":
+            forget(picked)
+    elif reopen_all(picked):
+        pause()
+
+
+def reopen_all(picked):
+    """Reopen agents on their hosts. Return True if some are still lost."""
+    problems = [p for host in dict.fromkeys(h for h, _, _ in picked)
+                for p in reopen(host, {i: a for h, i, a in picked if h == host})]
+    failed = {i for i, _ in problems}
+    # tmux started them, but claude can still fail, e.g. without a login. So keep
+    # them in the list. remember() removes them when they run.
+    with known_agents() as state:
+        for host, i, _ in picked:
+            agent = state.get(host, {}).get("lost", {}).get(i)
+            if agent and i not in failed:
+                agent["why"] = "reopened"
+    print("\n".join([f"Reopened {len(picked) - len(failed)} of {len(picked)} agents.", *(text for _, text in problems)]))
+    return bool(problems)
+
+
+def forget(picked):
+    with known_agents() as state:
+        for host, i, _ in picked:
+            state.get(host, {}).get("lost", {}).pop(i, None)
+
+
+def reopen(host, agents):
+    """Return the agents that could not be reopened, as (id, reason)."""
+    if host != LOCAL and not connect(host):
+        return [(i, f"{host}/{a['session']}: {host} is offline") for i, a in agents.items()]
+    taken = set(on(host, PATH_PREFIX + "tmux list-sessions -F '#{session_name}'").stdout.split("\n"))
+    names, problems = {}, []
+    for i, a in sorted(agents.items(), key=lambda x: position(x[1])):
+        print(f"{host}: {a['session']}  {a['title']}", flush=True)
+        if not re.fullmatch(r"[0-9a-f-]{36}", i):
+            problems.append((i, f"{a['session']}: bad session id"))
+            continue
+        first = a["session"] not in names
+        name = names.setdefault(a["session"], session_name(a["session"], taken) or "agent") if first else names[a["session"]]
+        start = (f"tmux new-session -d -x 200 -y 50 -s {shlex.quote(name)}" if first else
+                 f"tmux split-window -d -t {shlex.quote('=' + name + ':')}")
+        # "##": tmux expands formats in -c. claude finds a session only from the folder that the session belongs to.
+        result = on(host, PATH_PREFIX + f"""d={shlex.quote(a['cwd'])}
+p="$HOME/.claude/projects"
+if [ ! -f "$p/$(printf %s "$d" | sed 's/[^A-Za-z0-9]/-/g')/{i}.jsonl" ]; then
+  f=$(ls "$p"/*/{i}.jsonl 2>/dev/null | head -1)
+  [ -n "$f" ] || {{ echo "the saved session is gone" >&2; exit 1; }}
+  d=$(grep -o '"cwd":"[^"]*"' "$f" | head -1 | cut -d'"' -f4)
+fi
+[ -d "$d" ] || {{ echo "no folder $d" >&2; exit 1; }}
+d=$(printf %s "$d" | sed 's/#/##/g')
+{start} -c "$d" {agent_command("--resume " + i)}""" + ("" if first else
+                    f" && tmux select-layout -t {shlex.quote('=' + name + ':')} tiled"))
+        if result.returncode != 0:
+            problems.append((i, f"{host}/{a['session']}: {clean(result.stderr) or 'tmux did not start it'}"))
+            if first:
+                names.pop(a["session"])
+        else:
+            taken.add(name)
+    failed = {i for i, _ in problems}
+    with known_agents() as state:
+        known = state.setdefault(host, {"server": "", "agents": {}, "lost": {}})
+        known.setdefault("reopened", {}).update(
+            {i: {"at": time.time(), "since": a["since"]} for i, a in agents.items() if i not in failed})
+    if host == LOCAL:
+        ensure_sidebar("all")
+    else:
+        refresh(host)
+    return problems
+
+
+def fresh_row(key, agent=None):
+    """The current state of a pane, or None if it is not (this) agent now."""
+    host, pane = find(key)
+    for _ in range(3):
+        started = time.time()
+        data = collect(host) if host == LOCAL or connected(host) else None
+        if not data or data["at"] < started:  # collect() gives old data if the host does not answer
+            return None
+        if not data["torn"]:
+            break
+        time.sleep(0.2)
+    else:
+        return None
+    r = next((r for r in data["rows"] if r["pane"] == pane), None)
+    return {**r, "host": host} if r and r["id"] and agent in (None, r["id"]) else None
+
+
+def close_agent(key, agent):
+    """Close the pane, and return the problem or None. `agents restore` can
+    reopen the agent for 30 days."""
+    host, pane = find(key)
+    r = fresh_row(key, agent)
+    if not r or on(host, PATH_PREFIX + f"tmux kill-pane -t '{pane}'").returncode != 0:
+        return f"cannot close it: {host} does not answer, or the agent changed"
+    else:
+        with known_agents() as state:
+            known = state.setdefault(host, {"server": "", "agents": {}, "lost": {}})
+            known["agents"].pop(agent, None)
+            known["lost"][agent] = {**{k: r[k] for k in ("session", "index", "cwd", "title", "since")},
+                                    "why": "closed", "at": time.time()}
+    if host != LOCAL:
+        collect(host)
+    return None
+
+
+def reply(key):
+    """Send one line. A dialog is never answered from here: the user must see
+    what they approve."""
+    host, pane = find(key)
+    r, text, note = fresh_row(key), "", ""
+    while True:
+        if not r or r["status"] == "waiting":
+            print("This agent has a dialog open. Go there to answer it." if r else "This agent is not available now.")
+            return pause()
+        answer = ask("--disabled", "--info=hidden", f"--query={text}", f"--prompt=reply to {place(r)}> ",
+                     "--header=enter: send | esc: cancel | text already in its input box is sent too" + note,
+                     "--preview", f"{shlex.quote(ME)} preview {shlex.quote(key)}", "--preview-window=down,80%,follow")
+        if answer is None:
+            return
+        text = answer[0].strip()
+        if not text:
+            continue
+        r = fresh_row(key, r["id"])  # the state can change while the user types
+        if not r or r["status"] == "waiting":
+            continue
+        # Check again on the host, just before the text and just before Enter: a
+        # busy agent can open a dialog at any moment, and Enter would answer it.
+        sent = on(host, PATH_PREFIX + f"""no_dialog() {{
+  f=$(grep -lF {shlex.quote(r['id'])} "$HOME"/.claude/sessions/*.json 2>/dev/null | head -1)
+  [ -n "$f" ] && grep -q '"status"' "$f" && ! grep -Eq '"status": *"waiting"' "$f"
+}}
+no_dialog || exit 3
+tmux copy-mode -q -t '{pane}' 2>/dev/null
+tmux load-buffer -b agents-reply - && tmux paste-buffer -dpr -b agents-reply -t '{pane}' && sleep 0.3 || exit 1
+no_dialog || exit 4
+tmux send-keys -t '{pane}' Enter""", stdin=text)
+        if sent.returncode == 0:
+            return mark_read(key)
+        if sent.returncode == 4:
+            print("A dialog opened at this moment, so Enter was not sent. Go there to look at it.")
+            return pause()
+        note = "\nnot sent: " + (clean(sent.stderr) or "a dialog opened")
+
+
+# ---- helpers on a remote ---------------------------------------------------
+
+def pause():
+    with contextlib.suppress(KeyboardInterrupt, EOFError):
+        input("\nEnter = close ")
+
+
+def choose(prompt, options):
+    r = subprocess.run(["fzf", "--reverse", f"--prompt={prompt}> "], input="\n".join(options),
+                       text=True, stdout=subprocess.PIPE)
+    return r.stdout.strip() or sys.exit(0)
+
+
+def helper(host=None, action=None):
+    actions = dict(ACTIONS)
+    for line in config_lines("actions"):
+        name, eq, command = line.partition("=")
+        if eq:
+            actions[name.strip()] = command.strip()
+    if not hosts():
+        sys.exit(f"agents: no remotes in {CONF}/hosts")
+    host = host or (hosts()[0] if len(hosts()) == 1 else choose("host", hosts()))
+    action = action or choose(f"{host}", actions)
+    if host not in hosts() or action not in actions:
+        sys.exit(f"agents: unknown host or helper: {host} {action}")
+    print(f"{host}: {action}\n", flush=True)
+    script = PATH_PREFIX + actions[action]
+    if action in IN_REMOTE_TMUX:
+        inner = f'{script}; echo; echo "exit $?. Enter = close"; read -r _'
+        script = (PATH_PREFIX + "tmux -u new-session -A -s agents-helper " + shlex.quote("sh -c " + shlex.quote(inner))
+                  + " \\; set-option detach-on-destroy on")
+    code = run_with_browser(ssh(host, "-o", "ControlMaster=auto", "-o", "ControlPersist=yes", "-tt")
+                            + ["sh -c " + shlex.quote(script)])
+    if action != "shell" and (action not in IN_REMOTE_TMUX or code != 0):
+        print(f"\n{host}: {action} " + ("done" if code == 0 else f"failed (exit {code})"))
+        pause()
+
+
+def run_with_browser(cmd):
+    """Run cmd in a pty, and open the sign-in page it prints on this machine."""
+    opened, tail = set(), b""
+
+    def read(fd):
+        nonlocal tail
+        data = os.read(fd, 4096)
+        tail = (tail + data)[-8192:]
+        for url in SIGN_IN_URL.findall(tail):
+            if url not in opened:
+                opened.add(url)
+                subprocess.run(["open", url.decode("ascii", "ignore")], stdin=subprocess.DEVNULL)
+        return data
+
+    size = os.get_terminal_size()
+    return os.waitstatus_to_exitcode(pty.spawn(
+        ["sh", "-c", f'stty rows {size.lines} cols {size.columns}; exec "$@"', "sh", *cmd], read))
+
+
+def in_tmux_server(host, command, stdin="", timeout=30):
+    """Run command in the tmux server of host, where the keychain is unlocked.
+    stdin goes through a FIFO, so a secret is never in argv or in a file."""
+    script = PATH_PREFIX + "command=" + shlex.quote(command) + '''
+umask 077
+tmux list-sessions >/dev/null || exit 1
+d=$(mktemp -d) || exit 1
+trap 'rm -rf "$d"' EXIT
+mkfifo "$d/in"
+printf '%s\\n' "$command" > "$d/command"
+tmux run-shell -b "sh $d/command < $d/in > $d/out 2>&1; echo \\$? > $d/code.tmp; mv $d/code.tmp $d/code"
+cat > "$d/in"
+i=0
+while [ ! -f "$d/code" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done
+cat "$d/out"
+exit "$(cat "$d/code" 2>/dev/null || echo 1)"
+'''
+    return on(host, script, timeout, stdin)
+
+
+def store_token(host, token, folder, item="agents-op"):
+    """The method from the project READMEs: `security -i` reads its command
+    from stdin. Its -w prompt would cut the token to 128 characters."""
+    in_tmux_server(host, "security -i", f"add-generic-password -U -s {item} -a {folder} -w {token}\n")
+    # Compare a hash, so that the token does not come back over the wire.
+    check = in_tmux_server(host, f"security find-generic-password -s {item} -a {folder} -w | tr -d '[:space:]' | shasum -a 256")
+    return check.stdout[:64] == hashlib.sha256(token.encode()).hexdigest()
+
+
+def scope_name(folder):
+    """The folder relative to $HOME, which is the same on each machine."""
+    path = Path(folder).expanduser().resolve()
+    if not path.is_relative_to(HOME.resolve()) or path in (HOME.resolve(), (HOME / "code").resolve()):
+        sys.exit(f"agents: choose a project folder. {path} is not inside your home folder, or is too wide")
+    name = str(path.relative_to(HOME.resolve()))
+    if not re.fullmatch(r"[\w./-]+", name):
+        sys.exit(f"agents: the folder name has characters that are not supported: {name}")
+    return name
+
+
+def op_token(host, folder):
+    if host != LOCAL and host not in hosts():
+        sys.exit(f"agents: unknown host {host}")
+    name = scope_name(folder)
+    token = run(["pbpaste"]).stdout.strip()
+    if not re.fullmatch(r"ops_[A-Za-z0-9_=-]{200,}", token):
+        sys.exit("agents: the clipboard does not hold a complete service account token (ops_...)")
+    if host != LOCAL and not connect(host):
+        sys.exit(f"agents: cannot connect to {host}")
+    if on(host, f'[ -d "$HOME/{name}" ]').returncode != 0:
+        sys.exit(f"agents: {host} has no folder ~/{name}")
+    wrapper = (Path(ME).parent / "op-agent").read_text()
+    installed = on(host, INSTALL_WRAPPER, stdin=wrapper)
+    if installed.returncode != 0:
+        sys.exit(f"agents: {host}: {installed.stderr.strip() or 'cannot install the op wrapper'}")
+    if not store_token(host, token, name):
+        sys.exit(f"agents: {host}: the token is not in the Keychain. The clipboard is unchanged.")
+    print(f"{host}: token stored. Agents in ~/{name} can read these vaults:")
+    print(in_tmux_server(host, f'cd "$HOME/{name}" && CLAUDECODE=1 "$HOME/.local/bin/op" vault list').stdout)
+
+
+INSTALL_WRAPPER = '''f="$HOME/.local/bin/op"
+if [ -e "$f" ] && ! grep -q agents-op-wrapper "$f"; then echo "$f exists and is not the wrapper" >&2; exit 1; fi
+mkdir -p "$HOME/.local/bin" && cat > "$f.tmp" && chmod 755 "$f.tmp" && mv "$f.tmp" "$f"
+'''
+
+
+KEYS = """
+IN ANY PANE (C-s, then the key)
+  s       find an agent or session        F9, N   next agent that needs you
+  Space   back to the place before        F8, e   focus the sidebar and back
+  n       new agent (also C-n alone)      f       next tab of the sidebar
+  A       helpers on a remote             R       reopen lost or closed agents
+
+IN THE SIDEBAR
+  j k  up down  PageUp PageDown           enter   go to the agent
+  h l  tab  1-5  change the tab           esc     back to your pane
+  r       reply with one line             d       close (it asks)
+  x       dismiss, nothing to answer      n       new agent on this machine
+  a       show or hide old agents         /       find
+  o       helpers on this machine         q       hide the sidebar everywhere
+
+MARKS
+  !  a dialog is open                     ?  it ended with a question to you
+  +  done, and you did not look yet       ~  busy
+  &  background jobs run                  grey  the machine is offline
+  >  you are here                         *  the cursor
+"""
+
+# tmux covers the pane of the user with the output of these commands, and a
+# popup closes at once after an error. So both show an error in their own way.
+FROM_KEYS = {"next", "back", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
+IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys"}
+
+
+def run_main():
+    cmd, client = (sys.argv[1:] or ["pick"])[0], key_client()
+    in_popup = client and cmd in IN_POPUPS
+    if cmd not in FROM_KEYS and not in_popup:
+        return main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (Exception, SystemExit) as error:
+        if isinstance(error, SystemExit) and not isinstance(error.code, str):
+            raise
+        text = str(error) if isinstance(error, SystemExit) else f"{cmd} failed: {error!r}"
+        if in_popup:
+            print(text)
+            pause()
+        else:
+            say(client, clean(text.removeprefix("agents: ")))
+
+
+def main():
+    cmd, *args = sys.argv[1:] or ["pick"]
+    client = key_client()
+    if cmd == "pick":
+        pick(client)
+    elif cmd == "next":
+        go_next(client)
+    elif cmd == "back":
+        go_back(client)
+    elif cmd == "left" and len(args) == 2:
+        go_left(*args)
+    elif cmd == "restore":
+        sys.exit(1 if restore("--all" in args) else 0)
+    elif cmd == "reply" and args:
+        reply(args[0])
+    elif cmd == "keys":
+        print(KEYS)
+        pause()
+    elif cmd == "new":
+        new_agent(args[0] if args else None, client)
+    elif cmd == "session-changed" and len(args) == 2:
+        session_changed(*args)
+    elif cmd == "sidebar":
+        toggle_sidebar(client)
+    elif cmd == "filter":
+        next_tab(client)
+    elif cmd == "sidebar-ensure" and args:
+        ensure_sidebar(args[0])
+    elif cmd == "sidebar-run":
+        Sidebar().run()
+    elif cmd == "list":
+        print("\n".join(table("--all" in args, client)))
+    elif cmd == "refresh":
+        refresh_all()
+    elif cmd == "connect":
+        tell = args[:1] == ["--tell"]
+        names = args[tell:] or hosts()
+        with ThreadPoolExecutor() as pool:
+            for host, ok in zip(names, pool.map(connect, names)):
+                print(f"{host}: " + ("connected" if ok else "failed"))
+                if tell:
+                    say(client, f"{host} is connected" if ok else f"{host} does not answer")
+        refresh_all()
+    elif cmd == "do":
+        helper(*args[:2])
+    elif cmd == "op-token" and len(args) == 2:
+        op_token(*args)
+    elif cmd in ("go", "dismiss", "preview") and args:
+        {"go": lambda k: go(k, client), "dismiss": lambda k: mark_read(k, True), "preview": preview}[cmd](args[0])
+    elif cmd == "attach" and args:
+        attach(*args[:2])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    run_main()

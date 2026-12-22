@@ -215,6 +215,11 @@ class World:
         """The sidebar row of a session, or ""."""
         return next((line for line in self.sidebar()[2:-9] if line[3:].startswith(name + " ")), "")
 
+    def cursor(self):
+        """The row of the sidebar with the cursor, or "". It is in reverse video."""
+        colors = self.tmux("capture-pane", "-ep", "-t", "screen", server="out").split("\n")
+        return next((row for row, line in list(zip(self.sidebar(), colors))[1:] if line.startswith("\x1b[1;7m ")), "")
+
     def tab(self):
         return json.loads((self.home / ".cache/agents/sidebar.json").read_text())["tab"]
 

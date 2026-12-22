@@ -21,7 +21,7 @@ class Local(unittest.TestCase):
     def cursor_to(self, name):
         self.see(lambda: self.w.focus() == "sidebar", "the sidebar has no focus")
         for _ in range(12):
-            if any(line.startswith("*") and f" {name} " in line for line in self.w.sidebar()):
+            if f" {name} " in self.w.cursor():
                 return
             self.w.press("j")
             time.sleep(0.2)
@@ -238,11 +238,11 @@ class Local(unittest.TestCase):
         w.press("2")
         self.cursor_to("c3")
         w.press("x")
-        self.see(lambda: any(line.startswith("*") and " d4 " in line for line in w.sidebar()), "x does not go to the next row")
+        self.see(lambda: " d4 " in w.cursor(), "x does not go to the next row")
         w.press("k")
-        self.see(lambda: any(line.startswith("*") and " b2 " in line for line in w.sidebar()))
+        self.see(lambda: " b2 " in w.cursor())
         w.set_state(agents["b2"], "busy")
-        self.see(lambda: any(line.startswith("*") and " d4 " in line for line in w.sidebar()), "the cursor jumps")
+        self.see(lambda: " d4 " in w.cursor(), "the cursor jumps")
 
     def test_hide_and_narrow_window(self):
         w = self.w
@@ -293,7 +293,7 @@ class Local(unittest.TestCase):
         self.cursor_to("plain")
         for _ in range(5):
             w.press("k")
-        self.see(lambda: not any(line.startswith("*") for line in w.sidebar()), "k does not reach the tabs")
+        self.see(lambda: not w.cursor(), "k does not reach the tabs")
         w.press("l")
         self.see(lambda: w.tab() == "Need")
         w.press("Right")
@@ -303,7 +303,7 @@ class Local(unittest.TestCase):
         w.press("5")
         self.see(lambda: w.tab() == "All")
         w.press("j")
-        self.see(lambda: any(line.startswith("*") for line in w.sidebar()), "j does not go back to the list")
+        self.see(lambda: w.cursor(), "j does not go back to the list")
         w.press("Escape")
         self.see(lambda: w.focus() == "", "escape does not give the focus back")
         w.press("C-s", "f")
@@ -388,7 +388,7 @@ class Local(unittest.TestCase):
         self.see(lambda: w.sees("Unread 2"))
         w.press("F8")
         self.see(lambda: w.focus() == "sidebar")
-        cursor = lambda: next((line[3:6] for line in w.sidebar() if line.startswith("*")), "")
+        cursor = lambda: w.cursor()[3:6]
         self.see(lambda: cursor() == "s20")
         w.press("x")
         self.see(lambda: w.sees("Unread 1") and cursor() == "s21", "x does not go to the next unread agent")
@@ -402,6 +402,9 @@ class Local(unittest.TestCase):
         w.set_state(agents["s23"], "waiting", waitingFor="permission")
         self.see(lambda: w.sees("Need 1"))
         self.see(lambda: cursor() == at, "a new unread agent moves the cursor out of view")
+        w.press("C-k")
+        self.see(lambda: cursor() == "s23" and w.sees("Unread 1"), "C-k does not go to the top unread agent")
+        self.assertEqual(w.focus(), "sidebar")
 
     def test_break_a_pane_into_a_session(self):
         w = self.w

@@ -750,8 +750,7 @@ def agent_lines(shown, rows, offline, current, cursor, flat=False):
         space, when = " " * (28 - cells(text)), f"{age(r['since']):>4}"
         whole = CURSOR if key == cursor else HERE if key == current else GREY if r["host"] in offline else None
         if whole:
-            mark = "*" if key == cursor else " "
-            segments = [(whole, f"{mark}{symbol} {text}{space}{when}")]
+            segments = [(whole, f" {symbol} {text}{space}{when}")]
         else:
             segments = [("", " "), (TAGS.get(r["state"], ""), symbol), ("", " "), *parts,
                         ("", space), (GREY, when)]
@@ -1232,6 +1231,9 @@ class Sidebar:
                 self.activate(*self.frame[row][:2], column)
         elif key in ("j", "k", "\x1b[A", "\x1b[B"):
             self.move(1 if key in ("j", "\x1b[B") else -1)
+        elif key == "\x0b" and self.keys():  # C-k: the first agent, so the newest unread one
+            self.cursor, self.row = self.keys()[0], 0
+            self.scroll(-self.top)
         elif key == "\r" and self.cursor == ON_TABS:
             self.move(1)
         elif key == "\r":
@@ -2021,12 +2023,13 @@ IN THE SIDEBAR
   x       dismiss, nothing to answer      n       new agent on its machine
   a       show or hide old agents         /       find
   o       helpers on its machine          q       hide the sidebar everywhere
+  C-k     to the top, the first unread agent
 
 MARKS
   ●  a dialog is open                     ?  it ended with a question to you
   ✓  done, and you did not look yet       ❯  busy
   &  background jobs run                  grey  the machine is offline
-  *  the cursor                           green row  you are here
+  green row  you are here                 white row  the cursor
 """
 
 # tmux covers the pane of the user with the output of these commands, and a

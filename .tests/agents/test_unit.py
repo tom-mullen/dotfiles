@@ -236,6 +236,16 @@ class Layout(Base):
             self.assertEqual([line[0] for line in lines].count("host"), 2)
             self.assertEqual(text(lines[-2:]), [" ⊘ box: click to connect        12m", " ⊘ far: click to connect         6d"])
 
+    def test_the_vpn_rows(self):
+        states = {"off": {"up": 0, "answers": None}, "ok": {"up": NOW - 720, "answers": True},
+                  "bad": {"up": NOW - 720, "answers": False}}
+        for width in (m.ROW_WIDTH, 60):
+            shown = text(m.vpn_lines(states, width))[1:]
+            self.assertEqual({len(line) for line in shown}, {width})
+            self.assertEqual([" ".join(line.split()) for line in shown],
+                             ["⇄ vpn off: off, click to start", "⇄ vpn ok 12m", "⇄ vpn bad: no answer, click 12m"])
+        self.assertEqual(m.vpn_lines({}), [])
+
     def test_wide_characters_have_two_columns(self):
         r = rows()[:1]
         r[0]["session"] = "漢字" * 9

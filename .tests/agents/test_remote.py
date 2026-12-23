@@ -132,6 +132,115 @@ class Remote(unittest.TestCase):
         subprocess.run([str(w.home / "bin/agents2"), "refresh"], env=w.env, cwd=w.home)
         self.assertFalse((w.home / "direct").exists(), "ssh went on without the shared connection")
 
+    def test_new_agent_connects_only_after_enter(self):
+        w = self.w
+        with open(w.home / ".config/agents/hosts", "a") as f:
+            f.write("slow\n")
+        ssh = w.home / "bin/ssh"
+        ssh.rename(w.home / "bin/ssh-box")
+        w.program(ssh, f"""#!/bin/sh
+case " $* " in
+  *" -O check slow "*) exit 255 ;;
+  *"ls -d"*) echo x >> {w.home}/listed ;;
+  *" slow "*) echo x >> {w.home}/tried; sleep 2; exit 255 ;;
+esac
+exec {w.home}/bin/ssh-box "$@"
+""")
+        w.press("C-n")
+        self.see(lambda: w.sees(f"folder on {REMOTE}>") and w.sees("⊘ slow"))
+        w.press("Tab")
+        self.see(lambda: w.sees("folder on local>"), "the connected machines are not first")
+        w.press("Tab")
+        self.see(lambda: w.sees("slow is not connected. enter: connect"))
+        w.press("Tab")
+        self.see(lambda: w.sees(f"folder on {REMOTE}>"))
+        self.assertFalse((w.home / "tried").exists(), "tab connects to a machine")
+        self.assertEqual((w.home / "listed").read_text(), "x\n", "each tab asks the machine again")
+        w.press("BTab")
+        self.see(lambda: w.sees("folder on slow>"))
+        w.press("Enter")
+        self.see(lambda: w.sees("slow does not answer. enter: connect"))
+        self.assertTrue((w.home / "tried").exists())
+        w.press("Escape")
+        self.see(lambda: not w.sees("folder on"))
+        (w.home / "master").unlink()
+        w.press("C-n")
+        self.see(lambda: w.sees("folder on local>"), "a machine that is not connected is the default")
+        w.press("Tab")
+        self.see(lambda: w.sees(f"{REMOTE} is not connected"))
+        w.press("Enter")
+        self.see(lambda: w.sees("~/code/repo") and not w.sees("not connected"), "enter does not connect")
+
+    def test_vpn(self):
+        w = self.w
+        up = w.home / "wireguard/up"
+        up.mkdir(parents=True)
+        (w.home / "wireguard/WG.conf").write_text("[Interface]\nDNS = 192.0.2.1\n")
+        (w.home / ".config/agents/vpns").write_text("WG = work\n")
+        w.program(w.home / "bin/sudo", "#!/bin/sh\nexit 0\n")
+        w.program(w.home / "bin/ping", f"#!/bin/sh\n[ ! -e {w.home}/dead ]\n")
+        w.program(w.home / "bin/wg-quick", f"""#!/bin/sh
+echo "$@" >> {w.home}/wg
+case $1 in
+  up) echo utun9 > {up}/$2.name; rm -f {w.home}/dead {w.home}/remote-down ;;
+  down) rm {up}/$2.name ;;
+esac
+""")
+        calls = lambda: (w.home / "wg").read_text().split("\n")[:-1]
+        click = lambda: w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if "vpn work" in line))
+        (w.home / "master").unlink(missing_ok=True)
+        (w.home / "remote-down").touch()
+        w.run("vpn-check")  # the sidebar also does it, each 15 seconds
+        self.see(lambda: w.sees("vpn work: off"), "no row for the VPN")
+        click()
+        self.see(lambda: calls() == ["up WG"], "a click does not start the VPN")
+        self.see(lambda: (w.home / "master").exists(), "the remote is not connected after the VPN", 25)
+        self.see(lambda: any("vpn work" in line and "off" not in line for line in w.sidebar()), "the row does not change")
+        (w.home / "dead").touch()
+        w.run("vpn-check")
+        self.see(lambda: w.sees("vpn work: no answer"), "the sidebar does not see a dead VPN")
+        click()
+        self.see(lambda: calls()[1:] == ["down WG", "up WG"], "a dead VPN is not started again")
+        self.see(lambda: any("vpn work" in line and "answer" not in line for line in w.sidebar()))
+        self.see(lambda: not w.sees("Connecting"))
+        time.sleep(2)
+        w.press("C-s", "e")
+        self.see(lambda: w.focus() == "sidebar")
+        w.press("v")
+        self.see(lambda: w.sees("disconnect"), "v does not open the menu")
+        time.sleep(0.5)
+        w.press("d", "Escape")
+        self.see(lambda: not w.sees("disconnect"), "escape does not close the menu")
+        self.assertEqual(calls()[1:], ["down WG", "up WG"], "escape changes the VPN")
+        time.sleep(0.8)
+        w.press("v")
+        self.see(lambda: w.sees("disconnect"))
+        time.sleep(0.5)
+        w.press("x", "Up", "BSpace", "d", "Enter")
+        self.see(lambda: calls()[-1] == "down WG" and w.sees("vpn work: off"), "it does not stop")
+
+    def test_escape_closes_the_popups(self):
+        w = self.w
+        (w.home / ".config/agents/actions").write_text("hello = echo hi\n")
+        client = w.tmux("list-clients", "-F", "#{client_name}")
+        for args, shown in (("keys", "IN ANY PANE"), ("pick", "enter:"), ("new", "folder on"), ("restore", "No lost"),
+                            (f"do {REMOTE} hello", "hello done"), (f"do {REMOTE} nothing", "unknown host or helper")):
+            popup = subprocess.Popen(["tmux", "-L", "in", "display-popup", "-c", client, "-e", f"AGENTS_CLIENT={client}",
+                                      "-w", "80%", "-h", "80%", "-E", f"{w.home}/bin/agents {args}"], env=w.env, cwd=w.home)
+            self.see(lambda: w.sees(shown), f"no popup: {args}")
+            time.sleep(0.5)
+            w.press("Escape")
+            self.see(lambda: not w.sees(shown), f"escape does not close: {args}")
+            popup.wait(10)
+
+    def test_a_dead_link_does_not_stop_the_connection(self):
+        w = self.w
+        (w.home / "master").unlink(missing_ok=True)
+        link = w.home / f".cache/agents/cm-{REMOTE}"
+        link.symlink_to("gone")
+        self.assertIn("connected", w.run("connect", REMOTE).stdout)
+        self.assertFalse(link.is_symlink())
+
     def test_states_and_offline(self):
         w = self.w
         w.says(self.a, "Shall I?", home=self.far)

@@ -14,6 +14,7 @@
   agents sidebar         show the sidebar, or move the focus to it and back
   agents list [--all]    print the table
   agents connect [HOST]  open the shared SSH connection to the remotes
+  agents vpn [NAME]      start, reconnect or stop a WireGuard VPN
   agents do [HOST [ACT]] run a helper on a remote (gcloud login, unlock, ...)
   agents op-token HOST FOLDER
                          store the 1Password token that is in the clipboard for
@@ -21,6 +22,7 @@
 
 Remotes: one ssh host alias per line in ~/.config/agents/hosts.
 Extra helpers: "name = remote command" lines in ~/.config/agents/actions.
+Other names for VPNs in the sidebar: "NAME = other name" lines in ~/.config/agents/vpns.
 
 State comes from ~/.claude/sessions/<pid>.json, which Claude Code maintains.
 That file is internal to Claude Code, so an update can change its format.
@@ -42,10 +44,11 @@ import subprocess
 import sys
 import termios
 import textwrap
+import threading
 import time
 import tty
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HOME = Path.home()
@@ -56,6 +59,10 @@ VIEW = CACHE / "sidebar.json"
 HISTORY = CACHE / "history.json"
 AGENT = "claude"  # the command that starts an agent
 KNOWN = CACHE / "known.json"
+VPNS = CACHE / "vpn.json"
+# The folders of wg-quick: NAME.conf, and NAME.name while NAME is up.
+VPN_CONF, VPN_UP = map(Path, os.environ.get(
+    "AGENTS_WIREGUARD", "/opt/homebrew/etc/wireguard:/var/run/wireguard").split(":"))
 ME = str(Path(__file__).absolute())
 LOCAL = "local"
 REMOTE_REFRESH = 3  # seconds between background polls of a remote
@@ -166,12 +173,16 @@ def connect(host):
     commands that the user starts call this, never the background poll."""
     if connected(host):
         return True
-    # ssh -f keeps stderr open in the background, so do not capture it.
+    socket_file = SOCKETS / f"cm-{host}"
+    if socket_file.is_symlink():  # ssh cannot make its socket there
+        socket_file.unlink()
+    # ssh -f keeps stderr open in the background, so do not capture it. ssh can
+    # also connect without the shared socket, so look if it is there.
     try:
         return subprocess.run(
             ssh(host, "-o", "ControlMaster=yes", "-o", "ControlPersist=yes", "-o", "BatchMode=yes", "-fN"),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-        ).returncode == 0
+        ).returncode == 0 and connected(host)
     except subprocess.TimeoutExpired:
         return False
 
@@ -183,6 +194,97 @@ def on(host, script, timeout=10, stdin=None):
     command = ["sh", "-c", script] if host == LOCAL else ssh(
         host, "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false") + ["sh -c " + shlex.quote(script)]
     return run(command, timeout, stdin)
+
+
+# ---- VPNs ------------------------------------------------------------------
+
+def vpn_state(name):
+    """{"up": start time or 0, "answers": True, False, or None if unknown}. Only
+    root can ask WireGuard, so look if the DNS server of the VPN answers."""
+    try:
+        up = (VPN_UP / f"{name}.name").stat().st_mtime
+    except OSError:
+        return {"up": 0, "answers": None}
+    dns = re.search(r"^\s*DNS\s*=\s*([\d.]+)", (VPN_CONF / f"{name}.conf").read_text(), re.M | re.I)
+    ping = PATH_PREFIX + 'PATH="$PATH:/sbin"; ping -c 1 -t 2 ' + dns[1] if dns else ""
+    return {"up": up, "answers": any(run(["sh", "-c", ping]).returncode == 0 for _ in range(2)) if dns else None}
+
+
+def vpn_names():
+    return sorted(f.stem for f in VPN_CONF.glob("*.conf") if re.fullmatch(r"[\w=+.-]{1,15}", f.stem))
+
+
+def vpn_label(name):
+    labels = dict(map(str.strip, line.split("=", 1)) for line in config_lines("vpns") if "=" in line)
+    return labels.get(name) or name
+
+
+def check_vpns():
+    write_atomic(VPNS, {name: vpn_state(name) for name in vpn_names()})
+
+
+def vpns():
+    """The last known states. A check can take seconds, so it runs in the background."""
+    with contextlib.suppress(OSError):
+        if not vpn_names():
+            return {}
+        asked = CACHE / "vpn.asked"
+        if not asked.exists() or time.time() - asked.stat().st_mtime > 15:
+            private(CACHE)
+            asked.touch()
+            subprocess.Popen([ME, "vpn-check"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        with contextlib.suppress(ValueError):
+            return json.loads(VPNS.read_text())
+    return {}
+
+
+def vpn(name=None):
+    """In a popup, because sudo can ask for the password."""
+    names = vpn_names()
+    if not names:
+        sys.exit(f"agents: no WireGuard VPN in {VPN_CONF}")
+    name = name or (names[0] if len(names) == 1 else choose("vpn", names))
+    if name not in names:
+        sys.exit(f"agents: unknown VPN {name}")
+    state, stop, label = vpn_state(name), False, vpn_label(name)
+    if state["up"] and state["answers"] is not False:
+        print(f"VPN {label} is on ({age(state['up'])}).\n\n  r  reconnect\n  d  disconnect\n")
+        answer = (read_line("Type r or d, and Enter. Esc = close ") or "").strip().lower()
+        if answer not in ("r", "d"):
+            return
+        stop = answer == "d"
+    print(f"\nVPN {label}: {'disconnect' if stop else 'reconnect' if state['up'] else 'connect'}\n", flush=True)
+
+    def quick(action):
+        return subprocess.call(["sh", "-c", PATH_PREFIX + f'exec wg-quick {action} "$0"', name])
+
+    if subprocess.call(["sudo", "-v"]) != 0:
+        sys.exit("agents: nothing changed, sudo did not accept the password")
+    down = quick("down") if state["up"] else 0
+    failed = down if stop else quick("up")  # up can also succeed after a failed down
+    for _ in range(5):
+        state = vpn_state(name)
+        if stop or failed or state["answers"] is not False:
+            break
+    check_vpns()
+    if failed:
+        print(f"\nVPN {label}: wg-quick failed (exit {failed})")
+        return pause()
+    if stop:
+        return
+    if state["answers"] is False:
+        print(f"\nVPN {label} is on, but it does not answer.")
+        return pause()
+    print(f"\nVPN {label} is on.")
+    offline = [host for host in hosts() if not connected(host)]
+    if offline:
+        print(f"Connecting to {', '.join(offline)} ...", flush=True)
+        with ThreadPoolExecutor() as pool:
+            for host, ok in zip(offline, pool.map(connect, offline)):
+                print(f"{host}: " + ("connected" if ok else "does not answer"))
+        refresh_all()
+    time.sleep(1.5)
 
 
 # ---- state -----------------------------------------------------------------
@@ -203,7 +305,7 @@ def hosts():
 
 def write_atomic(path, data):
     private(path.parent)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data))
     tmp.replace(path)
 
@@ -598,7 +700,7 @@ def table(show_all=False, client=""):
 # A change of state changes a mark, and never moves a row.
 
 TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
-OFFLINE = "⊘"
+OFFLINE, VPN = "⊘", "⇄"
 SYMBOLS = {"WAIT": "●", "ASKS": "?", "DONE": "✓", "BUSY": "❯", "JOBS": "&"}
 # These do not fade: they must be easy to see while the user works in a pane.
 LOUD = {style for state in ("WAIT", "ASKS", "DONE") for style in (TAGS[state], TAGS[state].replace(";7", ""))}
@@ -839,6 +941,17 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
     return lines
 
 
+def vpn_lines(states, width=ROW_WIDTH):
+    lines = [("blank", None, False, [])] if states else []
+    for name, state in states.items():
+        bad = state["up"] and state["answers"] is False
+        text = f"vpn {vpn_label(name)}" + (": no answer, click" if bad else "" if state["up"] else ": off, click to start")
+        when = age(state["up"]) if state["up"] else ""
+        style = "1;35" if bad else "" if not state["up"] else GREY
+        lines.append(("vpn", name, False, [("32" if style == GREY else style, f" {VPN} "), (style, cut(text, width - 7).ljust(width - 7) + f"{when:>4}")]))
+    return lines
+
+
 def tab_labels(rows, offline, width=ROW_WIDTH):
     """(name, label, first column, last column) of each tab in the first row."""
     online = [r for r in rows if r["id"] and r["host"] not in offline]
@@ -852,10 +965,10 @@ def tab_labels(rows, offline, width=ROW_WIDTH):
 
 
 def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_old=False, tab="All",
-                  lost=0, closing=None, width=ROW_WIDTH):
+                  lost=0, closing=None, width=ROW_WIDTH, vpn_states={}):
     """The complete screen as (kind, target, needs you, segments) per row, and
     the corrected scroll offset."""
-    lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width)
+    lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width) + vpn_lines(vpn_states, width)
     if lost:
         lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
                  ("blank", None, False, []), *lines]
@@ -1013,6 +1126,7 @@ class Sidebar:
     def __init__(self):
         self.pane = os.environ["TMUX_PANE"]
         self.rows, self.offline, self.top, self.show_old, self.tab = [], {}, 0, False, next(iter(TABS))
+        self.vpns = {}
         self.current, self.cursor, self.focused, self.shown = None, None, False, False
         self.window = self.session = ""
         self.layout = self.pane_width = self.view_time = self.drawn_size = None
@@ -1034,14 +1148,14 @@ class Sidebar:
             view = json.loads(VIEW.read_text())
             self.rows, self.offline = view["rows"], view["offline"]
             self.top, self.show_old, self.tab = view["top"], view["show_old"], view["tab"]
-            self.lost = view["lost"]
+            self.lost, self.vpns = view["lost"], view["vpns"]
             self.view_time = stamp
         self.current = find_current(self.rows, self.window, self.session)
         return True
 
     def save(self):
         view = {"rows": self.rows, "offline": self.offline, "top": self.top, "show_old": self.show_old,
-                "tab": self.tab, "lost": self.lost}
+                "tab": self.tab, "lost": self.lost, "vpns": self.vpns}
         with contextlib.suppress(FileNotFoundError, ValueError):
             if json.loads(VIEW.read_text()) == view:
                 return
@@ -1065,6 +1179,7 @@ class Sidebar:
         if self.shown or not self.rows:
             refresh_in_background()
             self.rows, self.offline = snapshot()
+            self.vpns = vpns()
             self.lost = sum(a["why"] == "restart" for _, _, a in lost_agents())
         if self.shown and (fresh := news(self.rows, self.offline)):
             sys.stdout.write(notification(fresh))
@@ -1116,7 +1231,8 @@ class Sidebar:
     # -- view
 
     def lines(self):
-        return sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab, self.width())
+        return (sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab, self.width())
+                + vpn_lines(self.vpns, self.width()))
 
     def keys(self):
         return [target for kind, target, _, _ in self.lines() if kind == "agent"]
@@ -1146,12 +1262,12 @@ class Sidebar:
         size = os.get_terminal_size()
         self.frame, self.top = sidebar_frame(self.rows, self.offline, size.lines, self.top,
                                              self.current, self.cursor, self.show_old, self.tab,
-                                             self.lost, self.closing, self.width())
+                                             self.lost, self.closing, self.width(), self.vpns)
         out = []
         for kind, _, _, segments in self.frame:
             left, text = size.columns - 1, ""
             for style, part in segments:
-                if not self.focused and (kind in ("blank", "host") or style not in LOUD):
+                if not self.focused and (kind in ("blank", "host", "vpn") or style not in LOUD):
                     style = faded(style, self.colors)
                 part = cut(part, left, "")
                 text += f"\x1b[0;{style or 0}m{part}"
@@ -1209,6 +1325,8 @@ class Sidebar:
             self.popup("new", target)
         elif kind in ("restore", "keys"):
             self.popup(kind)
+        elif kind == "vpn":
+            self.popup("vpn", target)
         elif kind == "tabs":
             for name, _, first, last in tab_labels(self.rows, self.offline, self.width()):
                 if first <= column <= last:
@@ -1291,6 +1409,8 @@ class Sidebar:
             self.popup("new", *([on_agent.partition("|")[0]] if on_agent else []))
         elif key == "/":
             self.popup("pick")
+        elif key == "v":
+            self.popup("vpn")
         elif key == "o":
             host = (on_agent or "").partition("|")[0]
             self.popup("do", *([host] if host in hosts() else []))
@@ -1638,26 +1758,66 @@ def why_changed(typed, name, taken):
             f"Only letters, digits, - and _ are valid. New name: {name}")
 
 
+def machines_up():
+    """The machines that can be used at once, the default first."""
+    with ThreadPoolExecutor() as pool:
+        return [h for h, up in zip(hosts(), pool.map(connected, hosts())) if up] + [LOCAL]
+
+
+def folder_lists(machines):
+    """{machine: its folders, as a Future}. A daemon thread gets them one after
+    the other, so the page does not wait, and can close, while a machine is slow."""
+    lists = {m: Future() for m in machines}
+
+    def load():
+        for m, future in lists.items():
+            try:
+                future.set_result(folders(m))
+            except Exception as error:
+                future.set_exception(error)
+
+    threading.Thread(target=load, daemon=True).start()
+    return lists
+
+
 def choose_folder(host, query=""):
-    """Screen 1. Return (host, folder), or None if the user cancels."""
-    machines, note = [*hosts(), LOCAL], ""
+    """Screen 1. Return (host, folder), or None if the user cancels. Only Enter
+    connects to a machine, so that tab never waits for one that is offline."""
+    ready, note = machines_up(), ""
+    machines = ready + [h for h in hosts() if h not in ready]
+    lists = folder_lists(sorted(ready, key=lambda m: m != host))
     while True:
-        print(f"Connecting to {host} ...", flush=True)
-        up = host == LOCAL or connect(host)
-        bar = "  ".join(f"[{m}]" if m == host else m for m in machines)
+        up = host in lists
+        bar = "  ".join(f"[{name}]" if m == host else name for m in machines
+                        for name in [m if m in lists else f"{OFFLINE} {m}"])
         if not up:
-            note = f"{host}: OFFLINE. tab: other machine | ctrl-r: retry"
+            note = (note or f"{host} is not connected") + ". enter: connect"
         answer = ask("--exact", "--no-sort", "--delimiter=\t", "--nth=1", "--tabstop=44", f"--query={query}",
                      f"--prompt=folder on {host}> ", "--expect=tab,btab,ctrl-r",
-                     f"--header=machine: {bar}\ntab: machine | enter: next | esc: cancel" + (f"\n{note}" if note else ""),
-                     lines=folders(host) if up else [])
+                     f"--header=machine: {bar}\ntab: machine | enter: {'next' if up else 'connect'} | esc: cancel" + (f"\n{note}" if note else ""),
+                     lines=lists[host].result() if up else [])
         if answer is None:
             return None
         query, key, line = answer
         note = ""
         if key in ("tab", "btab"):
             host = machines[(machines.index(host) + (1 if key == "tab" else -1)) % len(machines)]
-        elif key != "ctrl-r" and up:
+        elif not up:
+            print(f"Connecting to {host} ... Ctrl-C = cancel", flush=True)
+            try:
+                if connect(host):
+                    refresh(host)
+                    lists |= folder_lists([host])
+                else:
+                    note = f"{host} does not answer"
+            except KeyboardInterrupt:
+                pass
+        elif key == "ctrl-r":
+            if host == LOCAL or connected(host):
+                lists |= folder_lists([host])
+            else:
+                del lists[host]
+        else:
             folder = line.split("\t")[0] or query.strip()
             if not folder:
                 continue
@@ -1670,7 +1830,7 @@ def choose_folder(host, query=""):
 
 def new_agent(host, client):
     """Two screens: machine and folder, then name."""
-    host = host or [*hosts(), LOCAL][0]
+    host = host or machines_up()[0]
     if host != LOCAL and host not in hosts():
         sys.exit(f"agents: unknown host {host}")
     query = ""
@@ -1768,7 +1928,7 @@ def restore(everything=False):
     picked = [x for x in lost if x[1] in chosen]
     if key == "ctrl-x":
         print(f"Forget {len(picked)} agents? You cannot reopen them from here.\n")
-        if input("Type y and Enter to forget. Enter = keep ").strip() == "y":
+        if (read_line("Type y and Enter to forget. Enter or esc = keep ") or "").strip() == "y":
             forget(picked)
     elif reopen_all(picked):
         pause()
@@ -1923,9 +2083,34 @@ tmux send-keys -t '{pane}' Enter""", stdin=text)
 
 # ---- helpers on a remote ---------------------------------------------------
 
+def read_line(prompt):
+    """As input(), but Escape gives None at once."""
+    if not sys.stdin.isatty():
+        return input(prompt)
+    print(prompt, end="", flush=True)
+    saved, text = termios.tcgetattr(0), ""
+    try:
+        tty.setcbreak(0)
+        while True:
+            data = os.read(0, 64).decode(errors="ignore")
+            if not data:
+                return None
+            for key in split_keys(data)[1]:
+                if key in ("\x1b", "\x04"):
+                    return None
+                if key in "\r\n":
+                    return text
+                text = text[:-1] if key in "\x7f\b" else text + key if key.isprintable() else text
+            print(f"\r{prompt}{text}\x1b[K", end="", flush=True)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        print(flush=True)
+
+
 def pause():
+    print()
     with contextlib.suppress(KeyboardInterrupt, EOFError):
-        input("\nEnter = close ")
+        read_line("Enter or esc = close ")
 
 
 def choose(prompt, options):
@@ -1949,7 +2134,7 @@ def helper(host=None, action=None):
     print(f"{host}: {action}\n", flush=True)
     script = PATH_PREFIX + actions[action]
     if action in IN_REMOTE_TMUX:
-        inner = f'{script}; echo; echo "exit $?. Enter = close"; read -r _'
+        inner = f'{script}; echo; echo "exit $?. Any key = close"; stty -icanon -echo; dd bs=1 count=1 >/dev/null 2>&1; stty sane'
         script = (PATH_PREFIX + "tmux -u new-session -A -s agents-helper " + shlex.quote("sh -c " + shlex.quote(inner))
                   + " \\; set-option detach-on-destroy on")
     code = run_with_browser(ssh(host, "-o", "ControlMaster=auto", "-o", "ControlPersist=yes", "-tt")
@@ -2062,18 +2247,20 @@ IN THE SIDEBAR
   a       show or hide old agents         /       find
   o       helpers on its machine          q       hide the sidebar everywhere
   C-k     to the top of the inbox         S-Left S-Right  change the width
+  v       VPN: start, reconnect or stop. A click on the VPN row does the same.
 
 MARKS
   ●  a dialog is open                     ?  it ended with a question to you
   ✓  done, and you did not look yet       ❯  busy
   &  background jobs run                  ⊘  machine is offline, its agents are grey
+  ⇄  a VPN (WireGuard)
   green row  you are here                 white row  the cursor
 """
 
 # tmux covers the pane of the user with the output of these commands, and a
 # popup closes at once after an error. So both show an error in their own way.
 FROM_KEYS = {"next", "back", "break", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
-IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys"}
+IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys", "vpn"}
 
 
 def run_main():
@@ -2139,8 +2326,14 @@ def main():
             for host, ok in zip(names, pool.map(connect, names)):
                 print(f"{host}: " + ("connected" if ok else "failed"))
                 if tell:
-                    say(client, f"{host} is connected" if ok else f"{host} does not answer")
+                    bad = [vpn_label(n) for n, s in ({} if ok else vpns()).items() if not s["up"] or s["answers"] is False]
+                    say(client, f"{host} is connected" if ok else f"{host} does not answer" + (
+                        f". VPN {', '.join(bad)} is off or does not answer: press v in the sidebar" if bad else ""))
         refresh_all()
+    elif cmd == "vpn":
+        vpn(args[0] if args else None)
+    elif cmd == "vpn-check":
+        check_vpns()
     elif cmd == "do":
         helper(*args[:2])
     elif cmd == "op-token" and len(args) == 2:

@@ -96,6 +96,7 @@ def load_module():
     """The script as a module, with its state in a temporary folder."""
     sys.dont_write_bytecode = True
     os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="agents-unit")
+    os.environ["AGENTS_WIREGUARD"] = "/nonexistent:/nonexistent"
     atexit.register(shutil.rmtree, os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     loader = importlib.machinery.SourceFileLoader("agents_script", str(SCRIPT))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("agents_script", loader))
@@ -121,6 +122,7 @@ class World:
         self.home = Path(os.path.realpath(tempfile.mkdtemp(prefix="agents-test-")))
         self.width, self.height, self.client = width, height, None
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "CLAUDE", "XDG_", "OP_", "GIT_", "AGENTS_"))}
+        self.env["AGENTS_WIREGUARD"] = f"{self.home}/wireguard:{self.home}/wireguard/up"  # never the VPNs of the user
         self.env.update(HOME=str(self.home), TERM="xterm-256color", SHELL="/bin/zsh", TMUX_TMPDIR=str(self.home),
                         PATH=f"{self.home}/bin:{self.env['PATH']}")
         for home in [self.home, *([self.home / "remote"] if remote else [])]:

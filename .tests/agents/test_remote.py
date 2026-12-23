@@ -142,10 +142,10 @@ class Remote(unittest.TestCase):
         time.sleep(4)
         data = json.loads(cache.read_text())
         cache.write_text(json.dumps({**data, "at": data["at"] - 600}))  # as if ten minutes went by
-        self.see(lambda: any(f"{REMOTE} OFFLINE" in line for line in w.sidebar()[:4]), "the first tab does not say it")
+        self.see(lambda: w.sees(f"⊘ {REMOTE}: click to connect"), "the first tab does not say it")
         self.assertTrue(w.sees(f"Nothing else ({REMOTE} offline)"))
         (w.home / "remote-down").unlink()
-        self.see(lambda: not any("OFFLINE" in line for line in w.sidebar()), seconds=25)
+        self.see(lambda: not any("⊘" in line for line in w.sidebar()), seconds=25)
 
 
 if __name__ == "__main__":

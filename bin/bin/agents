@@ -239,19 +239,29 @@ def parse(output):
     # A state file from before the start of tmux belongs to an ended agent, also
     # when another process has its pid now.
     since_start = float(server.strip().rpartition("-")[2] or 0) * 1000 - 5000
-    sessions, torn = {}, False
+    sessions, background, torn = {}, {}, False
     for text in ("\n" + sessions_text).split("\n@@\n")[1:]:
         try:
             s = json.loads(text)
             s = {"id": str(s["sessionId"]), "status": str(s.get("status")), "pane": str(s.get("tmux")).rpartition(".")[2],
                  "started": float(s.get("startedAt") or 0), "name": clean(str(s.get("name") or "")),
                  "since": float(s.get("statusUpdatedAt") or s.get("updatedAt") or 0) / 1000,
-                 "cwd": str(s.get("cwd") or ""), "why": clean(str(s.get("waitingFor") or ""))}
+                 "cwd": str(s.get("cwd") or ""), "why": clean(str(s.get("waitingFor") or "")),
+                 "job": s.get("jobId"), "parked": s.get("parkedJobId")}
         except (ValueError, TypeError, LookupError, AttributeError):
             torn = True  # Claude Code writes in place, or it has a new format
             continue
-        if s["started"] >= max(since_start, sessions.get(s["pane"], s)["started"]):
+        if s["job"]:
+            background[s["job"]] = s
+        elif s["started"] >= max(since_start, sessions.get(s["pane"], s)["started"]):
             sessions[s["pane"]] = s
+    # Claude Code can move the work of a pane to a background session. The pane
+    # then only shows that session, and its own state file does not change.
+    for pane, s in list(sessions.items()):
+        if s["parked"] in background and s["status"] not in ("busy", "waiting"):
+            sessions[pane] = background[s["parked"]]
+        elif s["parked"] and torn:
+            del sessions[pane]  # collect() then keeps the last known agent
     rows = []
     for line in panes_text.splitlines():
         parts = line.split("\t", len(PANE_FIELDS) - 1)
@@ -588,6 +598,7 @@ def table(show_all=False, client=""):
 # A change of state changes a mark, and never moves a row.
 
 TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
+OFFLINE = "⊘"
 SYMBOLS = {"WAIT": "●", "ASKS": "?", "DONE": "✓", "BUSY": "❯", "JOBS": "&"}
 # These do not fade: they must be easy to see while the user works in a pane.
 LOUD = {style for state in ("WAIT", "ASKS", "DONE") for style in (TAGS[state], TAGS[state].replace(";7", ""))}
@@ -801,11 +812,10 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
         empty = ("No agents. C-n starts one." if not any(r["id"] for r in rows) else
                  {"Need": "Nothing needs you.", "Busy": "No agent is busy.", "Jobs": "No background jobs."}.get(tab, ""))
         lines = lines + ([fold(old)] if old else []) or [("blank", None, False, [(GREY, "  " + empty)])]
-        # A host that was online today is on top: its agents can need the user.
-        down = [("host", h, False, [("1;35", cut(f"{h} OFFLINE" + (f" {age(at)}" if at else "") + ": click to connect", width))])
+        down = [("host", h, False, [("1;35", f" {OFFLINE} " + f"{short(h, width - 25)}: click to connect".ljust(width - 7)
+                                      + f"{age(at) if at else '':>4}")])
                 for h, at in offline.items() if h in order]
-        lately = [line for line in down if time.time() - offline[line[1]] < 86400]
-        return lately + lines + [line for line in down if line not in lately]
+        return lines + ([("blank", None, False, []), *down] if down else [])
 
     lines = []
     for host in [LOCAL, *hosts()]:
@@ -815,7 +825,7 @@ def sidebar_list(rows, offline, current=None, cursor=None, show_old=False, tab="
         head = f"{host} ({len(mine)})" if mine else host
         note, seen_at = "", offline.get(host)
         if host in offline:
-            note = f"OFFLINE, {age(seen_at)} old" if seen_at else "OFFLINE, no data"
+            note = f"{OFFLINE} OFFLINE, " + (f"{age(seen_at)} old" if seen_at else "no data")
         else:
             note = "+ new"
         lines.append(("host", host, False, [("1", cut(head, width - 1 - len(note))),
@@ -1810,6 +1820,12 @@ if [ ! -f "$p/$(printf %s "$d" | sed 's/[^A-Za-z0-9]/-/g')/{i}.jsonl" ]; then
   d=$(grep -o '"cwd":"[^"]*"' "$f" | head -1 | cut -d'"' -f4)
 fi
 [ -d "$d" ] || {{ echo "no folder $d" >&2; exit 1; }}
+for f in "$HOME"/.claude/sessions/*.json; do
+  p=${{f##*/}}
+  if kill -0 "${{p%.json}}" 2>/dev/null && grep -q '"sessionId": *"{i}"' "$f" && grep -q '"jobId"' "$f"; then
+    echo "it still runs in the background. To see it: claude attach {i[:8]}" >&2; exit 1
+  fi
+done
 d=$(printf %s "$d" | sed 's/#/##/g')
 {start} -c "$d" {agent_command("--resume " + i)}""" + ("" if first else
                     f" && tmux select-layout -t {shlex.quote('=' + name + ':')} tiled"))
@@ -2050,7 +2066,7 @@ IN THE SIDEBAR
 MARKS
   ●  a dialog is open                     ?  it ended with a question to you
   ✓  done, and you did not look yet       ❯  busy
-  &  background jobs run                  grey  the machine is offline
+  &  background jobs run                  ⊘  machine is offline, its agents are grey
   green row  you are here                 white row  the cursor
 """
 

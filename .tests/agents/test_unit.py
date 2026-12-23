@@ -69,6 +69,16 @@ class Input(Base):
         state = {"sessionId": "a", "tmux": "s:@1.%1", "status": "idle", **state}
         return "".join(f"{part}\n{m.MARK}\n" for part in ("\t".join(values.values()), "", server)) + "@@\n" + json.dumps(state) + "\n"
 
+    def test_work_in_a_background_session(self):
+        parked = self.output(statusUpdatedAt=1000, parkedJobId="b1")
+        job = "@@\n" + json.dumps({"sessionId": "b", "jobId": "b1", "status": "busy", "statusUpdatedAt": 9000}) + "\n"
+        shown = lambda output: [(r["pane"], r["id"], r["status"], r["since"]) for r in m.parse(output)["rows"]]
+        self.assertEqual(shown(parked + job), [("%1", "b", "busy", 9)])
+        self.assertEqual(shown(parked), [("%1", "a", "idle", 1)])  # the background session ended
+        self.assertEqual(shown(self.output(status="waiting", statusUpdatedAt=1000, parkedJobId="b1") + job),
+                         [("%1", "a", "waiting", 1)])
+        self.assertIsNone(shown(parked + job[:30] + "\n")[0][1])  # half written: collect() keeps the last one
+
     def test_a_title_cannot_break_the_format(self):
         data = m.parse(self.output(title=f"echo {m.MARK}"))
         self.assertEqual((data["rows"][0]["id"], data["server"]), ("a", "1-1"))
@@ -218,6 +228,13 @@ class Layout(Base):
         for one in r:
             one["state"] = "IDLE"
         self.assertFalse(any("Inbox" in line for line in text(m.sidebar_list(r, {}, tab="Recent"))))
+
+    def test_the_offline_hosts_are_together_at_the_end(self):
+        for tab in ("Recent", "Need"):
+            lines = m.sidebar_list(rows(), {"box": NOW - 720, "far": NOW - 6 * DAY}, tab=tab)
+            self.assertEqual([line[:2] for line in lines[-3:]], [("blank", None), ("host", "box"), ("host", "far")])
+            self.assertEqual([line[0] for line in lines].count("host"), 2)
+            self.assertEqual(text(lines[-2:]), [" ⊘ box: click to connect        12m", " ⊘ far: click to connect         6d"])
 
     def test_wide_characters_have_two_columns(self):
         r = rows()[:1]

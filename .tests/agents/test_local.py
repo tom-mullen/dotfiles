@@ -1,4 +1,6 @@
 """End to end on one machine: the sidebar, the popups and the keys."""
+import json
+import os
 import re
 import subprocess
 import time
@@ -67,6 +69,23 @@ class Local(unittest.TestCase):
         w.session("home")
         self.assertEqual(w.run("restore", "--all").stdout.splitlines()[-1], "Reopened 2 of 2 agents.")
         self.see(lambda: agents == set(w.agents()))
+
+    def test_restore_does_not_start_an_agent_that_runs_in_the_background(self):
+        w = self.w
+        w.session("home")
+        agent = w.start_agent("one")
+        w.run("list")
+        w.tmux("kill-server")
+        self.see(lambda: not w.agents())
+        w.session("home")
+        state = w.home / f".claude/sessions/{os.getpid()}.json"
+        state.write_text(json.dumps({"pid": os.getpid(), "sessionId": agent, "jobId": agent[:8], "status": "busy"}))
+        result = w.run("restore", "--all")
+        self.assertIn(f"claude attach {agent[:8]}", str(getattr(result, "stdout", result)))
+        self.assertNotIn("one", w.tmux("list-sessions", "-F", "#{session_name}").split())
+        state.unlink()
+        w.run("restore", "--all")
+        self.see(lambda: agent in w.agents())
 
     def test_restore_keeps_an_agent_that_does_not_start(self):
         w = self.w
@@ -528,9 +547,10 @@ class Local(unittest.TestCase):
         self.see(lambda: any("3 older than 2w" in line for line in w.sidebar()))
         for i in (5, 12, 19):
             w.tmux("switch-client", "-t", f"=s{i:02}")
-            time.sleep(1.2)
+            full = lambda: sum(1 for line in w.sidebar() if line) > 15
+            self.see(full, "the sidebar stays empty")
             for _ in range(8):
-                self.assertGreater(sum(1 for line in w.sidebar() if line), 15, "the sidebar was empty for a moment")
+                self.assertTrue(full(), "the sidebar was empty for a moment")
         self.assertEqual({r for r in w.tmux("list-panes", "-a", "-F", "#{@agents_role}#{pane_active}").split("\n") if "side" in r},
                          {"sidebar0"}, "a sidebar took the focus")
 

@@ -398,6 +398,7 @@ class Local(unittest.TestCase):
         self.assertFalse(w.sees("[yes]") or w.sees("[no]"), "no worktree question without git")
         w.press("Enter")
         self.see(lambda: any(a["args"] == [] and a["cwd"].endswith("plain") for a in w.agents().values()))
+        self.see(lambda: w.current() == "plain", "the client does not go to the new agent")
         folder("nothing-here")
         self.see(lambda: w.sees("No folder ~/code/nothing-here"))
 

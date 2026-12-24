@@ -40,7 +40,8 @@ class Remote(unittest.TestCase):
         w.type("home")
         time.sleep(0.6)
         w.press("Enter")
-        self.see(lambda: w.current() == "home")
+        self.see(lambda: w.current() == "home" and not w.sees("agents>"))
+        time.sleep(0.4)  # a popup that closes still takes the keys
         w.press("C-s", "Space")
         self.see(lambda: w.sees("<alpha>"))
         w.press("C-s", "c")  # all other prefix keys belong to the remote tmux
@@ -202,8 +203,7 @@ esac
         click()
         self.see(lambda: calls()[1:] == ["down WG", "up WG"], "a dead VPN is not started again")
         self.see(lambda: any("vpn work" in line and "answer" not in line for line in w.sidebar()))
-        self.see(lambda: not w.sees("Connecting"))
-        time.sleep(2)
+        self.see(lambda: not w.sees("VPN work"), "the popup stays open")
         w.press("C-s", "e")
         self.see(lambda: w.focus() == "sidebar")
         w.press("v")
@@ -218,6 +218,98 @@ esac
         time.sleep(0.5)
         w.press("x", "Up", "BSpace", "d", "Enter")
         self.see(lambda: calls()[-1] == "down WG" and w.sees("vpn work: off"), "it does not stop")
+
+    def test_build_server(self):
+        w = self.w
+        far = w.home / "remote"
+        (w.home / ".config/agents/build-server.sh").write_text(f"""# host: {REMOTE}
+if [ "$1" = logs ]; then
+  echo "$2" >> ~/logs; echo "log of $2"; [ "$2" = run-2 ] || exec sleep 300; exit 0
+fi
+cat ~/builds
+""")
+        now = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+        (far / "builds").write_text(f"on\nfirst\trunning\trun-1\t{now(720)}\t\nsecond\tsucceeded\trun-2\t{now(7300)}\tsam\n")
+        click = lambda what: w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if what in line))
+        w.run("build-check")  # the sidebar also does it
+        self.see(lambda: w.sees("build server: 1 running") and w.sees("first") and w.sees("12m"), "no builds in the sidebar", 40)
+        click("first")
+        self.see(lambda: w.sees("log of run-1"), "a click does not show the log")
+        time.sleep(0.8)
+        w.press("Escape")
+        self.see(lambda: not w.sees("log of run-1"), "escape does not close the log")
+        click("second")
+        self.see(lambda: w.sees("log of run-2") and w.sees("esc = close"), "no log of the build that ended")
+        time.sleep(0.8)
+        w.press("Escape")
+        self.see(lambda: not w.sees("log of run-2"))
+        self.assertEqual((far / "logs").read_text().split(), ["run-1", "run-2"])
+        (far / "builds").write_text("off\n")
+        w.run("build-check")
+        self.see(lambda: w.sees("build server: off"), "the row does not change")
+        click("first")
+        self.see(lambda: w.sees("The build server is off"), "no message that it is off")
+        time.sleep(0.8)
+        w.press("Escape")
+        self.see(lambda: not w.sees("The build server is off"))
+        self.assertEqual((far / "logs").read_text().split(), ["run-1", "run-2"], "it asks for a log of a server that is off")
+
+    def test_build_server_graphs(self):
+        w = self.w
+        far = w.home / "remote"
+        (w.home / ".config/agents/build-server.sh").write_text(f"""# host: {REMOTE}
+[ "$1" = list ] && {{ cat ~/builds; exit; }}
+[ -e ~/slow ] && sleep 30
+[ "$1" = logs ] && {{ echo "log of $2"; exit; }}
+[ "$1" = stats ] && cat ~/stats
+""")
+        now = time.time() // 60 * 60
+        stamp = lambda at: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+        (far / "builds").write_text(f"on\ntask\trunning\trun-1\t{stamp(now - 1200)}\tsam\tsome-api\tABC-12\tDo the thing\t\t\n"
+                                    f"other\tsucceeded\trun-2\t{stamp(now - 7200)}\t\tsome-fe\tABC-34\tAn older thing\t{stamp(now - 3600)}\t2.5\n")
+        (far / "stats").write_text("8\t34359738368\n" + "".join(
+            f"{stamp(now - ago * 60)}\t{cpu}\t{ram * 2 ** 30}\n" for start, cpu, ram in ((600, 0.4, 9), (30, 0.6, 30))
+            for ago in range(start, start - 30, -1)))
+        w.run("build-check")
+        self.see(lambda: w.sees("1 running"), "no build server in the sidebar", 40)
+        w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if "build server" in line))
+        self.see(lambda: w.sees("ABC-12") and w.sees("Do the thing") and w.sees("ABC-34") and w.sees("$2.50"), "no table of the builds")
+        w.press("Down", "Enter")
+        self.see(lambda: w.sees("log of run-2"), "enter does not show the log")
+        w.press("Escape")
+        self.see(lambda: w.sees("ABC-12") and not w.sees("log of"), "the table does not come back after the log")
+        w.press("Tab")
+        self.see(lambda: w.sees("average 60%") and w.sees("average 30 GB") and w.sees("- now"), "no graphs")
+        self.see(lambda: w.sees("ABC-12 task, sam"), "no build below the graphs")
+        w.press("Down")
+        self.see(lambda: w.sees("average 40%") and w.sees("average 9 GB"), "down does not show the time before")
+        w.press("Up")
+        self.see(lambda: w.sees("average 60%"))
+        w.press("Escape")
+        self.see(lambda: not w.sees("BUILD SERVER"), "escape does not close the graphs")
+        (far / "slow").touch()
+        time.sleep(0.8)
+        w.press("C-s", "e")
+        self.see(lambda: w.focus() == "sidebar")
+        w.press("b")
+        self.see(lambda: w.sees("ABC-12"))
+        w.press("Down", "Enter")
+        self.see(lambda: w.sees("An older thing") and w.sees("esc = close the log"))
+        w.press("Escape")
+        self.see(lambda: w.sees("ABC-12") and not w.sees("close the log"), "escape waits for a slow log", 3)
+        w.press(*["Down"] * 40)
+        time.sleep(0.5)
+        self.assertTrue(w.sees("ABC-12"), "many arrow keys close the popup")
+        w.press("Tab")
+        self.see(lambda: w.sees("average 60%") and w.sees("refreshing"), "a slow server hides the known data")
+        w.press("Escape")
+        self.see(lambda: not w.sees("BUILD SERVER"), "escape waits for the server", 4)
+        # The end of a build is the first check without it.
+        (far / "slow").unlink()
+        (far / "builds").write_text(f"on\ntask\tsucceeded\trun-1\t{stamp(now - 1200)}\t\n")
+        w.run("build-check")
+        known = json.loads((w.home / ".cache/agents/builds.json").read_text())["runs"][0]
+        self.assertLess(time.time() - known["end"], 60)
 
     def test_escape_closes_the_popups(self):
         w = self.w

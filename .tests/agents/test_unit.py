@@ -1,8 +1,22 @@
 """Logic without tmux: parsing, states, layout, notifications."""
+import contextlib
+import fcntl
 import json
+import os
+import pty
 import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import unittest
+from unittest import mock
 
 from harness import DAY, load_module
 
@@ -245,6 +259,216 @@ class Layout(Base):
             self.assertEqual([" ".join(line.split()) for line in shown],
                              ["⇄ vpn off: off, click to start", "⇄ vpn ok 12m", "⇄ vpn bad: no answer, click 12m"])
         self.assertEqual(m.vpn_lines({}), [])
+
+    def test_the_build_server_rows(self):
+        def build(name, status, since, end=0, owner=""):
+            return {"name": name, "status": status, "run": name, "since": since, "end": end, "owner": owner}
+        runs = [build("long-task", "running", NOW - 720, owner="sam"), *(build(f"b{i}", "failed", NOW - 7200, NOW - 7100) for i in range(2)),
+                build("good", "succeeded", NOW - 9000, NOW - 3600), build("bad", "timed_out", NOW - 9000, NOW - 5400, "sam")]
+        for width in (m.ROW_WIDTH, 60):
+            lines = m.build_lines({"state": "on", "runs": runs}, width)
+            shown = text(lines)[1:]
+            self.assertEqual({m.cells(line) for line in shown}, {width})
+            self.assertEqual([" ".join(line.split()) for line in shown],
+                             ["▣ build server: 1 running", "❯ long-task sam 12m", "✓ good 1h", "! bad sam 1h", "! b0 1h"])
+            self.assertEqual([line[1] for line in lines[1:]], [None, "long-task", "good", "bad", "b0"])
+        for state, note in (("on", "on, no builds"), ("off", "off"), ("starting", "starting"), ("", "no answer")):
+            self.assertEqual(text(m.build_lines({"state": state, "runs": []}))[1].strip(), f"▣ build server: {note}")
+        self.assertEqual(m.build_lines({}), [])
+        # Also without the focus, a build that failed does not look like a good one.
+        colors = {"foreground": (200, 200, 200), "background": (0, 0, 0), **{str(i): (30 * i, 200 - 20 * i, 90) for i in range(8)}}
+        self.assertEqual(len({m.faded(m.build_mark(status)[1], colors) for status in ("running", "succeeded", "failed", "cancelled")}), 4)
+
+    def test_the_graphs_of_the_build_server(self):
+        self.assertEqual(m.bars([0, 0.5, 1, 2], 2), ["  ██", "▁███"])
+        self.assertEqual(m.resample([1, 3, 5, 7], 2), [2, 6])
+        self.assertEqual(m.resample([1, 2], 4), [1, 1, 2, 2])
+        self.assertEqual(m.resample([1, 9, 1, 1], 2, max), [9, 1])
+        old, new = NOW - 90000, NOW - 3600
+        minutes = ([(old + 60 * i, 0.5, 8 * 2 ** 30) for i in range(20) if i not in (5, 6)]  # a short gap
+                   + [(new + 60 * i, 0.01, 30 * 2 ** 30) for i in range(60)])
+        self.assertEqual([(at, len(values)) for at, values in m.uptimes(minutes[::-1])], [(old, 20), (new, 60)])
+        self.assertEqual(m.uptimes([(60, 0.5, 0), (120, 0.5, 7), (180, 0.5, 0)]), [(60, [(0.5, 7)] * 3)])  # minutes without RAM data
+        server = {"state": "off", "at": NOW, "runs": [
+            {"name": "late", "status": "failed", "run": "2", "since": new + 3000, "end": new + 3300, "owner": "sam"},
+            {"name": "early", "status": "succeeded", "run": "1", "since": new + 60, "end": 0, "owner": ""}]}
+        for width in (70, 79, 130, 220):
+            for height in (24, 27, 30, 45, 70):
+                for chosen in (0, 1, 9):
+                    rows = m.stats_screen({"cpus": 8, "ram": 32 * 2 ** 30, "minutes": minutes}, server, chosen, width, height)
+                    shown = ["".join(part for _, part in row) for row in rows]
+                    self.assertLessEqual(max(map(m.cells, shown)), max(width, 79))
+                    self.assertLessEqual(len(shown), height, (width, height, chosen))
+                    self.assertIn("on 1h 20m   idle 1h 00m  (75%, CPU below 2%)", "".join(shown))
+                    self.assertEqual("late: failed, sam" in "".join(shown), chosen == 0 and height > 27)
+                    self.assertIn("average 50%   highest 50%" if chosen else "average 1%   highest 1%", "".join(shown))
+                    self.assertIn("esc = close", shown[-1])
+
+    def test_the_screens_without_data(self):
+        for state, waits, builds, stats in (("on", False, "No builds yet", "No data"), ("off", False, "server is off", "No data"),
+                                            ("starting", False, "is starting", "No data"), ("", True, "Loading", "Loading"),
+                                            ("", False, "No answer from", "No data")):
+            known = {"state": state, "at": NOW, "runs": []}
+            for rows, expected in ((m.builds_screen(known, None, 80, 24, "", waits), builds), (m.stats_screen(None, known, 0, 80, 24, "", waits), stats)):
+                shown = text([(None, None, None, row) for row in rows])
+                self.assertIn(expected, "".join(shown))
+                self.assertIn("esc = close", shown[-1])
+        self.assertEqual(m.current_state({"state": "on", "at": NOW - 400}), "")
+
+    def check(self, *output, code=0):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(m, "CONF", Path(folder)):
+            (Path(folder) / "answer").write_text("\n".join(output) + "\n")
+            (Path(folder) / "build-server.sh").write_text(f"# host: local\ncat {folder}/answer; exit {code}\n")
+            return m.check_builds()
+
+    def test_the_answers_of_the_build_server(self):
+        self.addCleanup(m.BUILDS.unlink, missing_ok=True)
+        begin = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 600))
+        self.assertTrue(self.check("on", f"one\trunning\tr1\t{begin}\tsam", f"two\tsucceeded\tr2\t{begin}\t\tapi\tABC-1\t{'long ' * 9000}\tbad\tnan"))
+        one, two = m.known_builds()["runs"]
+        self.assertEqual((one["status"], one["owner"], one["end"], one["cost"]), ("running", "sam", 0, None))
+        self.assertEqual((two["ticket"], two["end"], two["cost"]), ("ABC-1", 0, None))
+        self.assertLess(len(two["title"]), 301)
+        for answer, code in ((("on",), 1), (("what",), 0), ((), 0)):  # no answer: keep the known data
+            self.assertFalse(self.check(*answer, code=code))
+            self.assertEqual(len(m.known_builds()["runs"]), 2)
+        self.assertTrue(self.check("starting"))
+        self.assertEqual(m.known_builds()["runs"][0]["status"], "running")
+        self.assertTrue(self.check("off"))
+        self.assertEqual((m.known_builds()["state"], m.known_builds()["runs"][0]["status"]), ("off", "stopped"))
+        self.assertAlmostEqual(m.known_builds()["runs"][0]["end"], time.time(), delta=5)
+        for damaged in ("{}", "[]", "null", "{"):
+            m.BUILDS.write_text(damaged)
+            self.assertEqual(m.known_builds()["runs"], [])
+        self.assertEqual((m.utc("9999-12-31T23:00:00Z"), m.utc("-")), (0, 0))
+
+    def test_an_old_answer_does_not_replace_a_new_one(self):
+        self.addCleanup(m.BUILDS.unlink, missing_ok=True)
+        answers = [["on", "a\trunning\tr1"], ["on", "a\tsucceeded\tr1"]]
+
+        def slow(action):
+            answer = answers.pop(0)
+            time.sleep(0.5)
+            return answer
+
+        with mock.patch.object(m, "ask_build_server", slow), ThreadPoolExecutor() as pool:
+            first = pool.submit(m.check_builds)
+            time.sleep(0.2)
+            self.assertFalse(m.check_builds(wait=False))  # the background check drops out
+            self.assertTrue(first.result())
+            self.assertTrue(m.check_builds())
+        self.assertEqual(m.known_builds()["runs"][0]["status"], "succeeded")
+
+    def in_terminal(self, code):
+        """Run code with the module as m in a new terminal. Return its process id and the terminal."""
+        pid, terminal = pty.fork()
+        if not pid:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("4H", 24, 80, 0, 0))
+            os.execv(sys.executable, [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+                                      f"from harness import load_module; m = load_module()\n{code}"])
+        self.addCleanup(os.close, terminal)
+        return pid, terminal
+
+    def read_until(self, terminal, word):
+        seen = b""
+        while word not in seen:
+            self.assertTrue(select.select([terminal], [], [], 10)[0], f"no {word} in {seen}")
+            seen += os.read(terminal, 4096)
+
+    def ended(self, pid, terminal, seconds):
+        """Read the terminal too: a process waits at its end until its output is read."""
+        for _ in range(int(seconds * 10)):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return True
+            if select.select([terminal], [], [], 0.1)[0]:
+                with contextlib.suppress(OSError):
+                    os.read(terminal, 4096)
+        return False
+
+    def test_an_earlier_key_does_not_close_a_message(self):
+        pid, terminal = self.in_terminal("import time; print('READY', flush=True); time.sleep(0.8); m.pause()")
+        self.read_until(terminal, b"READY")
+        os.write(terminal, b"\n")
+        self.read_until(terminal, b"esc = close")
+        self.assertFalse(self.ended(pid, terminal, 0.7), "the earlier key closed it")
+        os.write(terminal, b"\x1b")
+        self.assertTrue(self.ended(pid, terminal, 5))
+
+    def test_a_popup_that_tmux_closes_leaves_no_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "build-server.sh").write_text(f"# host: local\nsleep 60 & echo $! > {folder}/$1.pid; echo STARTED; wait\n")
+            pid, terminal = self.in_terminal(f"from pathlib import Path; m.CONF = Path({folder!r}); m.CACHE = Path({folder!r})\n"
+                                             f"m.BUILDS, m.BUILD_STATS = m.CACHE / 'b.json', m.CACHE / 's.json'; m.BuildPopup().run()")
+            self.read_until(terminal, b"Loading")
+            pids = [Path(folder) / f"{action}.pid" for action in ("list", "stats")]
+            for _ in range(50):
+                if all(p.exists() and p.read_text().strip() for p in pids):
+                    break
+                time.sleep(0.1)
+            children = [p.read_text().strip() for p in pids]
+            os.kill(pid, signal.SIGTERM)
+            self.assertTrue(self.ended(pid, terminal, 5))
+            time.sleep(0.5)
+            self.assertEqual([c for c in children if not subprocess.run(["ps", "-p", c], capture_output=True).returncode], [])
+
+    def test_a_check_that_is_too_slow_leaves_no_process(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(m, "CONF", Path(folder)):
+            (Path(folder) / "build-server.sh").write_text(f"# host: local\nsleep 60 & echo $! > {folder}/pid; wait\n")
+            self.assertEqual(m.ask_build_server("list", 0.7), [])
+            pid = int((Path(folder) / "pid").read_text())
+            for _ in range(30):
+                time.sleep(0.1)
+                if subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode:
+                    return
+            self.fail("the child still runs")
+
+    def build(self, i, **more):
+        return {"name": f"task-{i}", "status": "succeeded", "run": str(i), "since": NOW - 3600 * (i + 1), "end": NOW - 3600 * i,
+                "owner": "", "project": "some-api", "ticket": f"ABC-{i}", "title": f"Title {i} " + "long " * 40, "cost": 1.5, **more}
+
+    def test_the_table_of_the_builds(self):
+        build = self.build
+        runs = [build(0), build(1, status="failed", ticket="", title=""), build(2, status="running", end=0, cost=None, owner="sam"),
+                *(build(i) for i in range(3, 60))]
+        runs.append({k: build(60)[k] for k in ("name", "status", "run", "since", "owner")})  # from an older file
+        for width in (79, 110, 145, 220):
+            for height in (24, 42, 70):
+                for run, expected in ((None, "ABC-2 "), ("30", "ABC-30"), ("60", "task-60"), ("gone", "ABC-2 ")):
+                    rows = m.builds_screen({"state": "on", "at": NOW, "runs": runs}, run, width, height)
+                    shown = text([(None, None, None, row) for row in rows])
+                    self.assertLessEqual(max(m.cells(line) for line in shown if "   task " not in line and "Last 7" not in line), width)
+                    self.assertLessEqual(len(shown), height)
+                    here, = ["".join(part for _, part in row) for row in rows if row and all(m.CHOSEN in style for style, _ in row)]
+                    self.assertIn(expected, here)
+                    self.assertEqual(m.cells(here), width)
+        shown = text([(None, None, None, row) for row in m.builds_screen({"state": "on", "at": NOW, "runs": runs}, None, 145, 70)])
+        table = [line for line in shown if "ABC-" in line or "task-1 " in line]
+        self.assertRegex(table[0], r"❯ .* ABC-2 +Title 2 .* sam +3h 00m *$")
+        self.assertRegex(table[1], r"✓ .* ABC-0 +Title 0 .* you +1h 00m +\$1.50 *$")
+        self.assertRegex(table[2], r"! .* - +task-1 .* you +1h 00m +\$1.50 *$")
+        self.assertIn("61 builds   1 running   59 succeeded   1 failed   $88   by you 60, sam 1", "".join(shown))
+        self.assertIn("  Running now   1 build", shown)
+
+    def test_the_builds_are_in_groups(self):
+        noon = m.datetime.datetime.combine(m.datetime.date.today(), m.datetime.time(12)).timestamp()
+        with mock.patch.object(m.time, "time", return_value=noon):
+            runs = [self.build(i, since=noon - hours * 3600) for i, hours in enumerate((1, 2, 14, 50))]
+            groups = [m.group_of(r) for r in m.in_order(runs + [self.build(9, since=noon - 90000, status="running")])]
+        self.assertEqual(groups[:4], ["Running now", "Today", "Today", "Yesterday"])
+        self.assertRegex(groups[4], r"^\w+ \d\d \w+$")
+
+    def test_the_cursor_stays_on_its_build(self):
+        popup = m.BuildPopup()
+        popup.known = {"state": "on", "runs": [self.build(i) for i in range(1, 5)]}
+        popup.move(1)
+        self.assertEqual(popup.run_id, "2")
+        popup.known["runs"].append(self.build(0))  # a new one comes
+        popup.move(0)
+        self.assertEqual(popup.run_id, "2")
+        popup.move(-10)
+        self.assertEqual(popup.run_id, "0")
+        popup.move(99)
+        self.assertEqual(popup.run_id, "4")
 
     def test_wide_characters_have_two_columns(self):
         r = rows()[:1]

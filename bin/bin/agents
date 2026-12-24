@@ -15,6 +15,8 @@
   agents list [--all]    print the table
   agents connect [HOST]  open the shared SSH connection to the remotes
   agents vpn [NAME]      start, reconnect or stop a WireGuard VPN
+  agents builds [RUN]    the build server: its builds, and graphs of its CPU and
+                         RAM. With RUN: the log of that build
   agents do [HOST [ACT]] run a helper on a remote (gcloud login, unlock, ...)
   agents op-token HOST FOLDER
                          store the 1Password token that is in the clipboard for
@@ -23,15 +25,29 @@
 Remotes: one ssh host alias per line in ~/.config/agents/hosts.
 Extra helpers: "name = remote command" lines in ~/.config/agents/actions.
 Other names for VPNs in the sidebar: "NAME = other name" lines in ~/.config/agents/vpns.
+Build server: ~/.config/agents/build-server.sh, a script with "# host: HOST" in
+its first line. It runs on that host, and it must not start a server that is off.
+  list      prints on, off or starting, then a line per build with tabs: name,
+            status, run, start time (UTC), owner if it is not you, and if known:
+            project, ticket, title, end time, cost in USD
+  logs RUN  prints the log until the build ends
+  stats     prints the number of CPUs and the bytes of RAM, then a line for each
+            minute that the server was on: time (UTC), CPU from 0 to 1, used
+            bytes of RAM (empty if unknown)
 
 State comes from ~/.claude/sessions/<pid>.json, which Claude Code maintains.
 That file is internal to Claude Code, so an update can change its format.
 """
+import atexit
+import calendar
 import collections
 import contextlib
+import datetime
 import fcntl
 import hashlib
+import itertools
 import json
+import math
 import os
 import pty
 import re
@@ -60,6 +76,7 @@ HISTORY = CACHE / "history.json"
 AGENT = "claude"  # the command that starts an agent
 KNOWN = CACHE / "known.json"
 VPNS = CACHE / "vpn.json"
+BUILDS, BUILD_STATS = CACHE / "builds.json", CACHE / "build-stats.json"
 # The folders of wg-quick: NAME.conf, and NAME.name while NAME is up.
 VPN_CONF, VPN_UP = map(Path, os.environ.get(
     "AGENTS_WIREGUARD", "/opt/homebrew/etc/wireguard:/var/run/wireguard").split(":"))
@@ -191,9 +208,12 @@ def on(host, script, timeout=10, stdin=None):
     """Run a script on a host, only over the shared connection. If that is
     gone, ssh would connect by itself, and 1Password would ask the user. With
     ProxyCommand=false this second way always fails."""
-    command = ["sh", "-c", script] if host == LOCAL else ssh(
-        host, "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false") + ["sh -c " + shlex.quote(script)]
-    return run(command, timeout, stdin)
+    return run(command_on(host, script), timeout, stdin)
+
+
+def command_on(host, script, *opts):
+    return ["sh", "-c", script] if host == LOCAL else ssh(
+        host, "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false", *opts) + ["sh -c " + shlex.quote(script)]
 
 
 # ---- VPNs ------------------------------------------------------------------
@@ -223,17 +243,22 @@ def check_vpns():
     write_atomic(VPNS, {name: vpn_state(name) for name in vpn_names()})
 
 
+def check_in_background(cmd, seconds):
+    """Run a slow check, not more often than each so many seconds."""
+    asked = CACHE / f"{cmd}.asked"
+    if not asked.exists() or abs(time.time() - asked.stat().st_mtime) > seconds:  # abs: the clock can go back
+        private(CACHE)
+        asked.touch()
+        subprocess.Popen([ME, cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def vpns():
-    """The last known states. A check can take seconds, so it runs in the background."""
+    """The last known states."""
     with contextlib.suppress(OSError):
         if not vpn_names():
             return {}
-        asked = CACHE / "vpn.asked"
-        if not asked.exists() or time.time() - asked.stat().st_mtime > 15:
-            private(CACHE)
-            asked.touch()
-            subprocess.Popen([ME, "vpn-check"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        check_in_background("vpn-check", 15)
         with contextlib.suppress(ValueError):
             return json.loads(VPNS.read_text())
     return {}
@@ -285,6 +310,605 @@ def vpn(name=None):
                 print(f"{host}: " + ("connected" if ok else "does not answer"))
         refresh_all()
     time.sleep(1.5)
+
+
+# ---- the build server ------------------------------------------------------
+
+def build_script(*args):
+    """(host, script), or None without a build server."""
+    try:
+        text = (CONF / "build-server.sh").read_text()
+    except OSError:
+        return None
+    host = re.match(r"#\s*host:\s*(\S+)", text)
+    return (host[1] if host else LOCAL), PATH_PREFIX + shlex.join(["set", "--", *args]) + "\n" + text
+
+
+def ask_build_server(action, seconds=60):
+    """The lines that the script prints, or [] without an answer. After the time
+    limit, or at the end of this process, also the children of the script stop."""
+    host, script = build_script(action)
+    asked = subprocess.Popen(command_on(host, script), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
+    stop = lambda: stop_group(asked)
+    atexit.register(stop)
+    try:
+        output = asked.communicate(timeout=seconds)[0]
+        return output.splitlines() if asked.returncode == 0 else []
+    except subprocess.TimeoutExpired:
+        stop()
+        return []
+    finally:
+        atexit.unregister(stop)
+
+
+def stop_group(process):
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+
+
+def utc(text):
+    """Seconds, or 0 if it is not a time until now."""
+    try:
+        at = calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return 0
+    return at if 0 < at < time.time() + 86400 else 0
+
+
+def known_builds():
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        known = json.loads(BUILDS.read_text())
+        return {"state": known["state"], "at": known["at"], "runs": list(known["runs"])}
+    return {"state": "", "at": 0, "runs": []}
+
+
+def current_state(known):
+    """The state, or "" when the last answer is too old."""
+    return known["state"] if abs(time.time() - known["at"]) < 300 else ""
+
+
+def check_builds(wait=True):
+    """Return False if there is no answer. Only one check runs at a time, so that
+    an old answer does not replace a new one."""
+    private(CACHE)
+    begin = time.time()
+    with open(CACHE / "builds.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return False
+        known = known_builds()
+        if begin <= known["at"] <= time.time():  # the check that we waited for has a new answer
+            return True
+        state, *lines = ask_build_server("list") or [""]
+        if state not in ("on", "off", "starting"):
+            return False
+        # A server that is off cannot tell its builds.
+        runs = [build_of(line) for line in lines] if state == "on" else known["runs"]
+        before = {r["run"]: r for r in known["runs"]}
+        for r in runs:
+            if state == "off" and r["status"] == "running":
+                r["status"] = "stopped"
+            old = before.get(r["run"], {})
+            # Without an end in the list, it is the first check that does not see the build run.
+            r["end"] = 0 if r["status"] == "running" else r.get("end") or (
+                time.time() if old.get("status") == "running" or r["status"] == "stopped" else old.get("end", 0))
+        write_atomic(BUILDS, {"state": state, "at": time.time(), "runs": list({r["run"]: r for r in runs}.values())})
+    return True
+
+
+def build_of(line):
+    # Other people write the names and titles, so they can be long.
+    name, status, run_id, started, owner, project, ticket, title, ended, cost = (
+        clean(field[:300]) for field in (line.split("\t") + [""] * 10)[:10])
+    return {"name": name, "status": status, "run": run_id, "since": utc(started), "owner": owner,
+            "project": project, "ticket": ticket, "title": title, "end": utc(ended),
+            "cost": float(cost) if re.fullmatch(r"\d{1,6}(\.\d+)?", cost) else None}
+
+
+def builds():
+    """The last known state for the sidebar, or {} without a build server."""
+    if not build_script():
+        return {}
+    known = known_builds()
+    with contextlib.suppress(OSError):
+        check_in_background("build-check", 60 if known["state"] == "off" else 30)
+    # No time in the result: the view of the sidebar changes only with its content.
+    return {"state": current_state(known),
+            "runs": [{k: r.get(k, 0) for k in ("name", "status", "run", "since", "end", "owner")} for r in known["runs"]
+                     if r["status"] == "running" or time.time() - last_time(r) < 86400]}
+
+
+def last_time(r):
+    """The end of a build, or its start."""
+    return r.get("end") or r["since"]
+
+
+NO_SERVER = {"off": "The build server is off. It starts with the next build.", "starting": "The build server is starting.",
+             "": "No answer from the build server."}
+
+
+def build_log(run_id):
+    known = known_builds()
+    r = next((r for r in known["runs"] if r["run"] == run_id), None)
+    if not r:
+        sys.exit(f"agents: unknown build {run_id}")
+    print(f"{r.get('title') or r['name']}\n", flush=True)
+    state = current_state(known)
+    if state in ("off", "starting"):
+        print(f"{NO_SERVER[state]} So there is no log.")
+        return pause()
+    print("esc = close the log" + (", the build continues" if r["status"] == "running" else "") + "\n", flush=True)
+    host, script = build_script("logs", run_id)
+    if show_until_escape(command_on(host, script, "-tt")):
+        pause()
+
+
+def check_build_stats():
+    """Return False if there is no answer."""
+    try:
+        (cpus, ram), *minutes = (line.split("\t") for line in ask_build_server("stats"))
+        stats = {"cpus": float(cpus), "ram": float(ram),
+                 "minutes": [(utc(at), float(cpu), float(used or 0)) for at, cpu, used in minutes]}
+    except ValueError:
+        return False
+    if not all(map(math.isfinite, [stats["cpus"], stats["ram"], *(v for minute in stats["minutes"] for v in minute)])):
+        return False
+    write_atomic(BUILD_STATS, stats)
+    return True
+
+
+def uptimes(minutes):
+    """Each time that the server was on: (start, a (CPU, RAM) for each minute).
+    A minute without RAM data gets the value of the minute before."""
+    found = []
+    for at, cpu, ram in sorted(minutes):
+        if not found or at - found[-1][0] - 60 * len(found[-1][1]) > 600:
+            found.append((at, []))
+        start, values = found[-1]
+        while len(values) < (at - start) // 60:  # a short gap
+            values.append(values[-1])
+        values.append((cpu, ram or (values[-1][1] if values else 0)))
+    for _, values in found:
+        first = next((ram for _, ram in values if ram), 0)
+        for i, (cpu, ram) in enumerate(values):
+            if ram:
+                break
+            values[i] = (cpu, first)
+    return found
+
+
+def average(values):
+    return sum(values) / len(values)
+
+
+def resample(values, columns, pick=average):
+    """One value for each column."""
+    n = len(values)
+    return [pick(values[i * n // columns:max(i * n // columns + 1, -(-(i + 1) * n // columns))]) for i in range(columns)]
+
+
+def bars(values, height=1):
+    """Rows of a graph, the top first. Values are from 0 to 1. The least is a
+    thin line, because no line means that there is no data."""
+    levels = [max(1, round(min(v, 1) * height * 8)) for v in values]
+    return ["".join(" ▁▂▃▄▅▆▇█"[max(0, min(8, level - 8 * row))] for level in levels) for row in reversed(range(height))]
+
+
+def span(seconds):
+    minutes = round(seconds / 60)
+    return f"{minutes // 60}h {minutes % 60:02}m" if minutes >= 60 else f"{minutes}m"
+
+
+# From the bottom of a graph to its limit: calm colors, then yellow, then red.
+CPU_HEAT = ((46, 160, 130), (72, 200, 140), (150, 210, 100), (240, 200, 80), (245, 140, 60), (240, 80, 80))
+RAM_HEAT = ((70, 110, 210), (90, 150, 240), (130, 150, 250), (180, 140, 245), (235, 120, 170), (240, 80, 80))
+IDLE_HEAT = ((130, 130, 130), (170, 170, 170))
+SOFT, TICKET = "38;2;140;142;155", "38;2;120;165;250"
+CHOSEN = "48;2;52;60;88"  # the background of the row with the cursor, always with the next color
+ON_CHOSEN = "38;2;240;240;245"
+BUILD_VIEWS = ("Builds", "CPU and RAM")
+GB = 2 ** 30
+
+
+def build_mark(status):
+    """(mark, style) of a build. The sidebar can only fade the basic colors."""
+    return {"running": ("❯", "36"), "succeeded": ("✓", "32"), "cancelled": ("!", "33"), "stopped": ("!", "33")}.get(status, ("!", "31"))
+
+
+def heat(colors, part):
+    """The style for a value from 0 to 1."""
+    at = max(0, min(part, 1)) * (len(colors) - 1)
+    low = min(int(at), len(colors) - 2)
+    return "38;2;" + ";".join(str(round(a + (b - a) * (at - low))) for a, b in zip(colors[low], colors[low + 1]))
+
+
+def graph(values, rows, colors, label):
+    """The rows of a graph with a scale and grid lines. label: value -> text."""
+    grid = {rows - 1 - round((rows - 1) * part): part for part in ((0, 0.25, 0.5, 0.75, 1) if rows >= 8 else (0, 0.5, 1))}
+    for i, bar in enumerate(bars(values, rows)):
+        row = [(SOFT, f"{label(grid[i]) if i in grid else '':>8} "), (GREY, "┤" if i in grid else "│")]
+        color = heat(colors, (rows - 1 - i) / (rows - 1))
+        for part in re.findall(r" +|[^ ]+", bar):
+            row.append((GREY, ("┈" if i in grid else " ") * len(part)) if part[0] == " " else (color, part))
+        yield row
+
+
+def heat_line(values, colors, high):
+    """A graph of one row, with the color of each value."""
+    return [(heat(colors, v), bars([v / high])[0]) for v in values]
+
+
+def gauge(part, width, colors):
+    full = max(1, round(min(part, 1) * width))
+    return [(heat(colors, i / max(1, width - 1)), "■") for i in range(full)] + [(GREY, "·" * (width - full))]
+
+
+def filled(text, size, right=False):
+    """The text in a column: cut or filled to its size."""
+    text = cut(text, size)
+    space = " " * (size - cells(text))
+    return space + text if right else text + space
+
+
+def on_cursor(row):
+    """The row with the cursor has a background, and normal text gets a color that fits to it."""
+    return [(f"{style if '8;2;' in style and style != SOFT else ON_CHOSEN};{CHOSEN}", part) for style, part in row]
+
+
+def clock(at, form="%H:%M"):
+    return time.strftime(form, time.localtime(at)) if at else "-"
+
+
+def window_of(count, chosen, size):
+    """The first of the rows that are shown, so that the chosen one is in the middle."""
+    return max(0, min(chosen - size // 2, count - size))
+
+
+def popup_head(known, view, note):
+    state = current_state(known)
+    tabs = [part for name in BUILD_VIEWS for part in (("1;7" if name == view else SOFT, f" {name} "), ("", " "))]
+    return [("1", "  BUILD SERVER  "), ({"on": "1;32", "off": SOFT, "starting": "1;33"}.get(state, "1;31"), state or "no answer"),
+            ("", "    "), *tabs, (SOFT, f"  {note}")]
+
+
+def without_data(known, waits):
+    state = current_state(known)
+    return [("", "  " + ("Loading ..." if waits else NO_SERVER.get(state, "No data yet.")))]
+
+
+def popup_keys(*keys):
+    return [(SOFT, "  " + "   ".join([*keys, "esc = close"]))]
+
+
+# -- the table
+
+def in_order(runs):
+    """The builds that run, then the others. The newest is first."""
+    return sorted(runs, key=lambda r: (r["status"] != "running", -r["since"]))
+
+
+def money(runs):
+    return sum(r.get("cost") or 0 for r in runs)
+
+
+def build_time(r):
+    end = time.time() if r["status"] == "running" else r.get("end")
+    return span(end - r["since"]) if end and r["since"] else "-"
+
+
+def group_of(r):
+    if r["status"] == "running":
+        return "Running now"
+    days = (datetime.date.today() - datetime.date.fromtimestamp(r["since"])).days
+    return {0: "Today", 1: "Yesterday"}.get(days) or clock(r["since"], "%a %d %b")
+
+
+def week_line(runs):
+    week = [r for r in runs if time.time() - r["since"] < 7 * 86400]
+    states, people = collections.Counter(r["status"] for r in week), collections.Counter(r["owner"] or "you" for r in week)
+    more = "+" if len(week) == len(runs) >= 100 else ""  # the server gives only the newest 100
+    line = [(SOFT, "  Last 7 days   "), ("1", f"{len(week)}{more}"), (SOFT, " builds   ")]
+    for status in sorted(states, key=lambda s: (s != "running", s != "succeeded", s)):
+        line += [("1;" + build_mark(status)[1], str(states[status])), (SOFT, f" {status.replace('_', ' ')}   ")]
+    return line + [("1", f"${money(week):,.0f}"), (SOFT, "   by "), ("", ", ".join(f"{who} {n}" for who, n in people.most_common(4)))]
+
+
+def build_table(runs, chosen, width, size):
+    """The title of the columns, and at most size rows. Each group has a heading."""
+    who = min(12, max(3, *(cells(r["owner"] or "you") for r in runs)))
+    ticket = min(12, max(6, *(cells(r.get("ticket") or "") for r in runs)))
+    project = min(28, max(7, *(cells(r.get("project") or "") for r in runs))) if width >= 170 else 0
+    spec = max(10, width - 37 - who - ticket - (project + 2 if project else 0))
+
+    def row(r):
+        (mark, color), live = build_mark(r["status"]), r["status"] == "running"
+        return [("1;" + color, f"   {mark} "), (SOFT, filled(clock(r["since"]), 7)),
+                (TICKET, filled(r.get("ticket") or "-", ticket + 2)), ("", filled(r.get("title") or r["name"], spec) + "  "),
+                *([(SOFT, filled(r.get("project") or "-", project + 2))] if project else []),
+                (SOFT, filled(r["owner"] or "you", who + 2)), (color if live else "", filled(build_time(r), 7, True)),
+                (SOFT, filled("" if r.get("cost") is None else f"${r['cost']:.2f}", 9, True) + "   ")]
+
+    lines, at = [], 0  # (group, row)
+    for name, group in itertools.groupby(runs, group_of):
+        group = list(group)
+        count = f"{len(group)} build{'s' if len(group) > 1 else ''}"
+        cost = f"   ${money(group):,.2f}" if money(group) else ""
+        head = [("1", f"  {name}"), (SOFT, f"   {count}{cost}")]
+        lines += [(None, [])] * bool(lines) + [(head, head)]
+        for r in group:
+            at = len(lines) if r is chosen else at
+            lines.append((head, on_cursor(row(r)) if r is chosen else row(r)))
+    first = window_of(len(lines), at, size)
+    shown = [line for _, line in lines[first:first + size]]
+    if first and lines[first][0] and first != at:  # the group of the first row stays visible
+        shown[0] = lines[first][0]
+    titles = ("     " + filled("START", 7) + filled("TICKET", ticket + 2) + filled("SPEC", spec + 2)
+              + (filled("PROJECT", project + 2) if project else "") + filled("WHO", who + 2) + "   TIME" + "     COST")
+    return [[(SOFT, titles)], *shown]
+
+
+def build_details(r, width):
+    _, color = build_mark(r["status"])
+    facts = (("", r["status"].replace("_", " ")), ("task", r["name"]), ("project", r.get("project")), ("run", r["run"]),
+             ("started", clock(r["since"], "%a %d %b %H:%M")))
+    line = [("", "  ")]
+    for name, value in facts:
+        line += [(SOFT, f"{name} " if name else ""), ("" if name else "1;" + color, value or "-"), ("", "   ")]
+    return [[(GREY, "  " + "─" * (width - 4))], [("1", "  " + cut(r.get("title") or r["name"], width - 4))], line]
+
+
+def builds_screen(known, run_id, width, height, note="", waits=False):
+    """The table of the builds, as segments. The cursor is on the build run_id, or on the first."""
+    runs = in_order(known["runs"])
+    gap = [[]] if height >= 40 else []
+    out = [*gap, popup_head(known, "Builds", note), []]
+    if not runs:
+        nothing = [("", "  No builds yet.")] if current_state(known) == "on" else without_data(known, waits)
+        return [*out, nothing, [], popup_keys("tab = CPU and RAM")]
+    at = next((i for i, r in enumerate(runs) if r["run"] == run_id), 0)
+    out += [week_line(runs), [], *gap]
+    end = [[], *build_details(runs[at], width), [],
+           [*popup_keys("j k = choose", "enter = log", "tab = CPU and RAM"), (SOFT, f"   {at + 1} of {len(runs)}")]]
+    return out + build_table(runs, runs[at], width, max(3, height - len(out) - len(end) - 1)) + end
+
+
+# -- the graphs
+
+def usual(values):
+    return sorted(values)[int(len(values) * 0.95)]
+
+
+def month_lines(found, ram_size, width):
+    use = [v for _, values in found for v in values]
+    cpus, rams = [c for c, _ in use], [m for _, m in use]
+    on, idle = 60 * len(use), 60 * sum(cpu < 0.02 for cpu in cpus)
+    size = max(8, min(30, width - 64))
+    in_gb = lambda value: f"{value / GB:.0f} GB"
+    return [[(SOFT, "  Last 30 days   on "), ("1", span(on)), (SOFT, "   idle "), ("1", span(idle)), (SOFT, f"  ({idle / on:.0%}, CPU below 2%)")],
+            *([("", f"  {name}  "), *gauge(usual(values) / full, size, colors), ("1", f"  {text(usual(values)):<5}"),
+               (SOFT, "  or less for 95% of the time   highest "), ("1;" + heat(colors, max(values) / full), text(max(values)))]
+              for name, values, full, colors, text in (("CPU", cpus, 1, CPU_HEAT, "{:.0%}".format), ("RAM", rams, ram_size, RAM_HEAT, in_gb)))]
+
+
+def time_axis(start, end, columns):
+    axis, marks = [" "] * columns, 4 if columns >= 60 else 2
+    for i in range(marks + 1):
+        at = round((columns - 5) * i / marks)
+        axis[at:at + 5] = clock(start + (end - start) * i / marks)
+    return [(SOFT, " " * 10 + "".join(axis))]
+
+
+def build_bar(r, start, end, columns):
+    """A line from the start to the end of a build, below the graphs, with its name."""
+    def column(at):
+        return max(0, min(columns - 1, int((at - start) * columns / (end - start))))
+
+    first = column(r["since"])
+    size = max(1, column(end if r["status"] == "running" else r.get("end") or r["since"]) - first + 1)
+    color = build_mark(r["status"])[1]
+    text = " ".join(filter(None, (r.get("ticket"), r["name"])))
+    text += "" if r["status"] in ("running", "succeeded") else f": {r['status']}"  # the color tells these two
+    text += f", {r['owner']}" if r["owner"] else ""
+    before, bar = ("", " " * (10 + first)), (color, "━" * size)
+    if first + size + 1 + cells(text) <= columns:
+        return [before, bar, ("", " " + text)]
+    if first > cells(text):
+        return [("", " " * (9 + first - cells(text)) + text + " "), bar]
+    name = cut(f" {text} ", max(size - 2, 0))  # no space on a side, so the name is in the bar
+    return [before, (color, "━" * min(size, 2)), ("", name), (color, "━" * (size - 2 - cells(name)))]
+
+
+def uptime_table(found, chosen, ram_size, width, size):
+    wide = width >= 100
+    room = max(8, min(60, (width - 54) // 2 if wide else width - 52))
+    high = max(cpu for _, values in found for cpu, _ in values) or 1
+    titles = f"   ON SINCE      TIME ON  {filled(f'CPU (top = {high:.0%})', room)}  " + (
+        f"{filled(f'RAM (top = {ram_size / GB:.0f} GB)', room)}  " if wide else "") + "CPU MAX  RAM MAX"
+    out, first = [[(SOFT, titles)]], window_of(len(found), chosen, size)
+    for i, (start, values) in list(enumerate(found))[first:first + size]:
+        cpu, ram = [c for c, _ in values], [m / ram_size for _, m in values]
+        row = [("", f"   {clock(start, '%d %b %H:%M')}  {span(60 * len(values)):>7}  "),
+               *heat_line(resample(cpu, room), CPU_HEAT, high), ("", "  "),
+               *([*heat_line(resample(ram, room, max), RAM_HEAT, 1), ("", "  ")] if wide else []),
+               (heat(CPU_HEAT, max(cpu)), f"{max(cpu):>7.0%}"), (heat(RAM_HEAT, max(ram)), f"{max(ram) * ram_size / GB:>6.0f} GB"), ("", "  ")]
+        out.append(on_cursor(row) if i == chosen else row)
+    return out
+
+
+def stats_screen(stats, known, chosen, width, height, note="", waits=False):
+    """The graphs, as segments. chosen: 0 is the newest uptime."""
+    gap = [[]] if height >= 40 else []
+    size = f"{stats['cpus']:.0f} CPUs, {stats['ram'] / GB:.0f} GB RAM   " if stats else ""
+    out = [*gap, popup_head(known, "CPU and RAM", size + note), []]
+    if not stats or not stats["minutes"]:
+        return [*out, [("", "  Loading ..." if waits else "  No data about the CPU and the RAM.")], [], popup_keys("tab = builds")]
+    found, ram_size = uptimes(stats["minutes"])[::-1], stats["ram"] or 1
+    chosen = max(0, min(chosen, len(found) - 1))
+    start, values = found[chosen]
+    end = start + 60 * len(values)
+    live = current_state(known) == "on" and not chosen and time.time() - end < 900
+    until = "now" if live else clock(end, "%H:%M" if clock(start, "%d") == clock(end, "%d") else "%d %b %H:%M")
+    out += [*month_lines(found, ram_size, width), [], *gap,
+            [("", "  "), ("1;4", f"{clock(start, '%d %b %H:%M')} - {until}"), (SOFT, f"   {span(end - start)}")], *gap]
+
+    columns, listed = max(10, width - 12), min(len(found), 10 if height >= 52 else 7, max(1, min(3, height - 23), height - 34))
+    builds = in_order(r for r in known["runs"] if start - 600 <= r["since"] < end)
+    room = 6 if gap else 3 if height >= 28 else 0
+    shown = builds if len(builds) <= room else builds[:max(0, room - 1)]
+    more = [[(SOFT, f"{'':10}+ {len(builds) - len(shown)} more builds")]] if len(shown) < len(builds) and room else []
+    below = [time_axis(start, end, columns), *(build_bar(r, start, end, columns) for r in sorted(shown, key=lambda r: r["since"])),
+             *more, [], *gap, *uptime_table(found, chosen, ram_size, width, listed), [], popup_keys("j k = another period", "tab = builds")]
+    rows = max(3, min(14, (height - len(out) - len(below) - 2 - len(gap)) // 2))
+    cpu, ram = [c for c, _ in values], [m / ram_size for _, m in values]
+    in_gb = lambda value: f"{value * ram_size / GB:.0f} GB"
+    for name, note, colors, series, pick, label in (
+            ("CPU", "", CPU_HEAT, cpu, average, "{:.0%}".format), ("RAM", "highest in each column   ", RAM_HEAT, ram, max, in_gb)):
+        mean, high = average(series), max(series)
+        out += [*(gap if name == "RAM" else []),
+                [("1;" + heat(colors, 0.2), f"  {name}"), (SOFT, f"   {note}average "), (heat(colors, mean), label(mean)),
+                 (SOFT, "   highest "), ("1;" + heat(colors, high), label(high))],
+                *graph(resample(series, columns, pick), rows, colors, label)]
+    return out + below
+
+
+class BuildPopup:
+    """The builds and the graphs. The last known data is shown at once, and new
+    data comes from threads, so that a key never waits for the server."""
+
+    def __init__(self):
+        self.view, self.run_id, self.uptime = BUILD_VIEWS[0], None, 0
+        self.checks, self.asked = {}, 0
+        self.stats, self.stamp, self.drawn = None, None, None
+        self.known = known_builds()
+
+    def ask(self):
+        def answer(check, result):
+            try:
+                result.set_result(bool(check()))
+            except Exception:
+                result.set_result(False)
+
+        self.asked = time.time()
+        for view, check in zip(BUILD_VIEWS, (check_builds, check_build_stats)):
+            self.checks[view] = Future()
+            threading.Thread(target=answer, args=(check, self.checks[view]), daemon=True).start()
+
+    def load(self):
+        self.known = known_builds()
+        with contextlib.suppress(OSError, ValueError):
+            stamp = BUILD_STATS.stat().st_mtime_ns
+            if stamp != self.stamp:
+                self.stats, self.stamp = json.loads(BUILD_STATS.read_text()), stamp
+
+    def draw(self):
+        size, check = os.get_terminal_size(), self.checks[self.view]
+        waits, width = not check.done(), size.columns - 1
+        since = self.known["at"] if self.view == "Builds" else (self.stamp or 0) / 10 ** 9
+        note = "refreshing ..." if waits else "" if check.result() or not since else f"no answer, data from {clock(since, '%d %b %H:%M')}"
+        rows = (builds_screen(self.known, self.run_id, width, size.lines, note, waits) if self.view == "Builds" else
+                stats_screen(self.stats, self.known, self.uptime, width, size.lines, note, waits))
+        text = "".join(f"\x1b[{i + 1};1H" + "".join(f"\x1b[0;{style or 0}m{part}" for style, part in fitted(row, width)) + "\x1b[0m\x1b[K"
+                       for i, row in enumerate(rows[:size.lines])) + "\x1b[J"
+        if text != self.drawn:
+            sys.stdout.write(f"\x1b[?2026h{text}\x1b[?2026l")
+            sys.stdout.flush()
+            self.drawn = text
+
+    def move(self, step):
+        if self.view == "Builds":
+            runs = [r["run"] for r in in_order(self.known["runs"])]
+            if runs:
+                at = runs.index(self.run_id) if self.run_id in runs else 0
+                self.run_id = runs[max(0, min(at + step, len(runs) - 1))]
+        elif self.stats:
+            self.uptime = max(0, min(self.uptime + step, len(uptimes(self.stats["minutes"])) - 1))
+
+    def choose(self):
+        """Handle the keys. Return the run whose log the user wants, or "" to close."""
+        while True:
+            if time.time() - self.asked > 60:
+                self.ask()
+            self.load()
+            self.draw()
+            for key in pressed_keys(0.5):
+                if key in CLOSE_KEYS:
+                    return ""
+                if key in ("\t", "\x1b[Z", "h", "l", "\x1b[C", "\x1b[D"):
+                    self.view = BUILD_VIEWS[1 - BUILD_VIEWS.index(self.view)]
+                elif key in ("\r", "\n") and self.view == "Builds" and self.known["runs"]:
+                    self.move(0)  # without a cursor yet, it is the first
+                    return self.run_id
+                elif key in MOVE_KEYS:
+                    self.move(MOVE_KEYS[key])
+
+    def run(self):
+        for closed in (signal.SIGHUP, signal.SIGTERM):  # so that the checks stop too
+            signal.signal(closed, lambda *_: sys.exit(1))
+        with single_keys():
+            while True:
+                sys.stdout.write("\x1b[?25l")
+                try:
+                    run_id = self.choose()
+                finally:
+                    sys.stdout.write("\x1b[?25h\x1b[0m\x1b[2J\x1b[H")
+                    sys.stdout.flush()
+                if not run_id:
+                    return
+                build_log(run_id)
+                self.drawn = None
+
+
+CLOSE_KEYS = {"\x1b", "q", "\x04"}
+MOVE_KEYS = {"j": 1, "\x1b[B": 1, "k": -1, "\x1b[A": -1, "\x1b[6~": 10, "\x1b[5~": -10, "g": -10 ** 6, "G": 10 ** 6}
+
+
+@contextlib.contextmanager
+def single_keys():
+    """The terminal gives each key at once, and keeps the keys typed before."""
+    saved = termios.tcgetattr(0)
+    try:
+        tty.setcbreak(0, termios.TCSADRAIN)
+        yield
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+
+def pressed_keys(seconds=None):
+    """The keys, or [] after some seconds without one. A closed terminal is C-d."""
+    if not select.select([0], [], [], seconds)[0]:
+        return []
+    data = os.read(0, 4096)
+    return split_keys(data.decode(errors="ignore"))[1] if data else ["\x04"]
+
+
+def fitted(segments, width):
+    """The segments, cut at the width of the screen."""
+    for style, part in segments:
+        part = cut(part, width, "")
+        width -= cells(part)
+        yield style, part
+
+
+def show_until_escape(command):
+    """Show the output of command. Return False if the user stopped it."""
+    show = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    try:
+        with single_keys():
+            while show.poll() is None:
+                if CLOSE_KEYS & set(pressed_keys(0.2)):
+                    return False
+        return True
+    finally:
+        show.terminate()
+        try:
+            show.wait(2)
+        except subprocess.TimeoutExpired:
+            show.kill()
+        # The output can leave the mouse, the other screen or a color on.
+        print("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1049l\x1b[?25h\x1b[0m", end="", flush=True)
 
 
 # ---- state -----------------------------------------------------------------
@@ -700,7 +1324,7 @@ def table(show_all=False, client=""):
 # A change of state changes a mark, and never moves a row.
 
 TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
-OFFLINE, VPN = "⊘", "⇄"
+OFFLINE, VPN, BUILD = "⊘", "⇄", "▣"
 SYMBOLS = {"WAIT": "●", "ASKS": "?", "DONE": "✓", "BUSY": "❯", "JOBS": "&"}
 # These do not fade: they must be easy to see while the user works in a pane.
 LOUD = {style for state in ("WAIT", "ASKS", "DONE") for style in (TAGS[state], TAGS[state].replace(";7", ""))}
@@ -952,6 +1576,27 @@ def vpn_lines(states, width=ROW_WIDTH):
     return lines
 
 
+def build_lines(server, width=ROW_WIDTH):
+    """The build server, then the builds that run and the last ones that ended on this day."""
+    if not server:
+        return []
+    running = [r for r in server["runs"] if r["status"] == "running"]
+    ended = sorted((r for r in server["runs"] if r not in running), key=last_time, reverse=True)[:3]
+    state = f"{len(running)} running" if running else {"on": "on, no builds"}.get(server["state"], server["state"] or "no answer")
+    if not server["state"]:
+        state = "no answer"
+    lines = [("blank", None, False, []),
+             ("build", None, False, [("32" if server["state"] == "on" else GREY, f" {BUILD} "),
+                                     ("" if running else GREY, filled(f"build server: {state}", width - 3))])]
+    who = min(10, max((cells(r["owner"]) for r in running + ended), default=0))
+    for r in running + ended:
+        mark, style = build_mark(r["status"])
+        lines.append(("build", r["run"], False, [
+            (style, f"   {mark} "), (GREY if mark == "✓" else "", filled(r["name"], width - 11 - who) + "  "),
+            (GREY, filled(r["owner"], who) + f"{age(last_time(r)):>4}")]))
+    return lines
+
+
 def tab_labels(rows, offline, width=ROW_WIDTH):
     """(name, label, first column, last column) of each tab in the first row."""
     online = [r for r in rows if r["id"] and r["host"] not in offline]
@@ -965,10 +1610,11 @@ def tab_labels(rows, offline, width=ROW_WIDTH):
 
 
 def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_old=False, tab="All",
-                  lost=0, closing=None, width=ROW_WIDTH, vpn_states={}):
+                  lost=0, closing=None, width=ROW_WIDTH, vpn_states={}, build_server={}):
     """The complete screen as (kind, target, needs you, segments) per row, and
     the corrected scroll offset."""
-    lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width) + vpn_lines(vpn_states, width)
+    lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width)
+    lines = lines + build_lines(build_server, width) + vpn_lines(vpn_states, width)
     if lost:
         lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
                  ("blank", None, False, []), *lines]
@@ -1126,7 +1772,7 @@ class Sidebar:
     def __init__(self):
         self.pane = os.environ["TMUX_PANE"]
         self.rows, self.offline, self.top, self.show_old, self.tab = [], {}, 0, False, next(iter(TABS))
-        self.vpns = {}
+        self.vpns, self.builds = {}, {}
         self.current, self.cursor, self.focused, self.shown = None, None, False, False
         self.window = self.session = ""
         self.layout = self.pane_width = self.view_time = self.drawn_size = None
@@ -1148,14 +1794,15 @@ class Sidebar:
             view = json.loads(VIEW.read_text())
             self.rows, self.offline = view["rows"], view["offline"]
             self.top, self.show_old, self.tab = view["top"], view["show_old"], view["tab"]
-            self.lost, self.vpns = view["lost"], view["vpns"]
+            self.lost, self.vpns, self.builds = view["lost"], view["vpns"], view["builds"]
             self.view_time = stamp
         self.current = find_current(self.rows, self.window, self.session)
         return True
 
     def save(self):
         view = {"rows": self.rows, "offline": self.offline, "top": self.top, "show_old": self.show_old,
-                "tab": self.tab, "lost": self.lost, "vpns": self.vpns}
+                "tab": self.tab, "lost": self.lost, "vpns": self.vpns,
+                "builds": self.builds}
         with contextlib.suppress(FileNotFoundError, ValueError):
             if json.loads(VIEW.read_text()) == view:
                 return
@@ -1179,7 +1826,7 @@ class Sidebar:
         if self.shown or not self.rows:
             refresh_in_background()
             self.rows, self.offline = snapshot()
-            self.vpns = vpns()
+            self.vpns, self.builds = vpns(), builds()
             self.lost = sum(a["why"] == "restart" for _, _, a in lost_agents())
         if self.shown and (fresh := news(self.rows, self.offline)):
             sys.stdout.write(notification(fresh))
@@ -1232,7 +1879,7 @@ class Sidebar:
 
     def lines(self):
         return (sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab, self.width())
-                + vpn_lines(self.vpns, self.width()))
+                + build_lines(self.builds, self.width()) + vpn_lines(self.vpns, self.width()))
 
     def keys(self):
         return [target for kind, target, _, _ in self.lines() if kind == "agent"]
@@ -1262,12 +1909,12 @@ class Sidebar:
         size = os.get_terminal_size()
         self.frame, self.top = sidebar_frame(self.rows, self.offline, size.lines, self.top,
                                              self.current, self.cursor, self.show_old, self.tab,
-                                             self.lost, self.closing, self.width(), self.vpns)
+                                             self.lost, self.closing, self.width(), self.vpns, self.builds)
         out = []
         for kind, _, _, segments in self.frame:
             left, text = size.columns - 1, ""
             for style, part in segments:
-                if not self.focused and (kind in ("blank", "host", "vpn") or style not in LOUD):
+                if not self.focused and (kind in ("blank", "host", "vpn", "build") or style not in LOUD):
                     style = faded(style, self.colors)
                 part = cut(part, left, "")
                 text += f"\x1b[0;{style or 0}m{part}"
@@ -1296,7 +1943,7 @@ class Sidebar:
                          start_new_session=True, env={**os.environ, "AGENTS_CLIENT": self.client()})
 
     def popup(self, *args):
-        client, size = self.client(), "100%" if args == ("keys",) else "80%"
+        client, size = self.client(), {"keys": "100%", "builds": "95%"}.get(args[0], "80%")
         self.start("tmux", "display-popup", "-c", client, "-e", f"AGENTS_CLIENT={client}", "-w", size, "-h", size, "-E",
                    shlex.join([ME, *args]))
         self.quiet_until = time.time() + 0.6  # keys typed before it opens are not commands
@@ -1327,6 +1974,8 @@ class Sidebar:
             self.popup(kind)
         elif kind == "vpn":
             self.popup("vpn", target)
+        elif kind == "build":
+            self.popup("builds", *([target] if target else []))
         elif kind == "tabs":
             for name, _, first, last in tab_labels(self.rows, self.offline, self.width()):
                 if first <= column <= last:
@@ -1411,6 +2060,8 @@ class Sidebar:
             self.popup("pick")
         elif key == "v":
             self.popup("vpn")
+        elif key in ("b", "B"):
+            self.popup("builds")
         elif key == "o":
             host = (on_agent or "").partition("|")[0]
             self.popup("do", *([host] if host in hosts() else []))
@@ -2088,27 +2739,25 @@ def read_line(prompt):
     if not sys.stdin.isatty():
         return input(prompt)
     print(prompt, end="", flush=True)
-    saved, text = termios.tcgetattr(0), ""
+    text = ""
     try:
-        tty.setcbreak(0)
-        while True:
-            data = os.read(0, 64).decode(errors="ignore")
-            if not data:
-                return None
-            for key in split_keys(data)[1]:
-                if key in ("\x1b", "\x04"):
-                    return None
-                if key in "\r\n":
-                    return text
-                text = text[:-1] if key in "\x7f\b" else text + key if key.isprintable() else text
-            print(f"\r{prompt}{text}\x1b[K", end="", flush=True)
+        with single_keys():
+            while True:
+                for key in pressed_keys():
+                    if key in ("\x1b", "\x04"):
+                        return None
+                    if key in "\r\n":
+                        return text
+                    text = text[:-1] if key in "\x7f\b" else text + key if key.isprintable() else text
+                print(f"\r{prompt}{text}\x1b[K", end="", flush=True)
     finally:
-        termios.tcsetattr(0, termios.TCSADRAIN, saved)
         print(flush=True)
 
 
 def pause():
     print()
+    if sys.stdin.isatty():  # a key from before the message must not close it
+        termios.tcflush(0, termios.TCIFLUSH)
     with contextlib.suppress(KeyboardInterrupt, EOFError):
         read_line("Enter or esc = close ")
 
@@ -2248,19 +2897,22 @@ IN THE SIDEBAR
   o       helpers on its machine          q       hide the sidebar everywhere
   C-k     to the top of the inbox         S-Left S-Right  change the width
   v       VPN: start, reconnect or stop. A click on the VPN row does the same.
+  b       build server: its builds with their logs, and graphs of its CPU and
+          RAM. A click on its row does the same, and a click on a build shows its log.
 
 MARKS
   ●  a dialog is open                     ?  it ended with a question to you
   ✓  done, and you did not look yet       ❯  busy
   &  background jobs run                  ⊘  machine is offline, its agents are grey
-  ⇄  a VPN (WireGuard)
+  ⇄  a VPN (WireGuard)                    ▣  the build server, with its builds:
+                                          ❯ runs  ✓ succeeded  ! failed or stopped
   green row  you are here                 white row  the cursor
 """
 
 # tmux covers the pane of the user with the output of these commands, and a
 # popup closes at once after an error. So both show an error in their own way.
 FROM_KEYS = {"next", "back", "break", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
-IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys", "vpn"}
+IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys", "vpn", "builds"}
 
 
 def run_main():
@@ -2334,6 +2986,12 @@ def main():
         vpn(args[0] if args else None)
     elif cmd == "vpn-check":
         check_vpns()
+    elif cmd == "builds":
+        if not build_script():
+            sys.exit(f"agents: no build server in {CONF}/build-server.sh")
+        build_log(args[0]) if args else BuildPopup().run()
+    elif cmd == "build-check":
+        check_builds(wait=False)
     elif cmd == "do":
         helper(*args[:2])
     elif cmd == "op-token" and len(args) == 2:

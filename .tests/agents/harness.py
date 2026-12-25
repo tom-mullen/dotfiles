@@ -53,7 +53,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 [ -d "$root/remote" ] || { echo "no remote in this test" >&2; exit 255; }
 while [ $# -gt 0 ]; do
   case $1 in
-    -O) [ -e "$root/master" ]; exit ;;
+    -O)
+      [ "$2" = exit ] && { rm -f "$root/master" "$root/stuck"; exit; }
+      [ -e "$root/master" ]; exit ;;
     -fN) touch "$root/master"; exit 0 ;;
     -o)
       case $2 in ControlMaster=auto) touch "$root/master" ;; ProxyCommand=false) shared=1 ;; esac
@@ -63,6 +65,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 shift
+# The shared connection is dead, but the ssh process on this machine does not know it.
+[ -e "$root/stuck" ] && [ -e "$root/master" ] && [ -z "$FROM_TEST" ] && exec sleep 30
 if [ ! -e "$root/master" ] && [ -z "$FROM_TEST" ]; then
   [ -n "$shared" ] && exit 255
   touch "$root/direct"

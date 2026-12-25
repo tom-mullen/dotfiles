@@ -188,11 +188,23 @@ def connected(host):
 def connect(host):
     """Open the shared connection. It can cause a 1Password prompt, so only
     commands that the user starts call this, never the background poll."""
+    private(CACHE)
+    with open(CACHE / f"connect-{host}.lock", "w") as lock:  # two at once would leave an ssh process
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return open_connection(host)
+
+
+def open_connection(host):
     if connected(host):
-        return True
-    socket_file = SOCKETS / f"cm-{host}"
-    if socket_file.is_symlink():  # ssh cannot make its socket there
-        socket_file.unlink()
+        # That asks only the ssh process on this machine. Its connection can be
+        # dead, for example after a change of network, so also ask the host. An
+        # error before the time limit can come from a good connection, for
+        # example with too many sessions.
+        code = on(host, "true", timeout=8).returncode
+        if code == 0 or code != 124 and connected(host):
+            return True
+        run(ssh(host, "-O", "exit"), timeout=3)
+    (SOCKETS / f"cm-{host}").unlink(missing_ok=True)  # after a crash, ssh cannot make its socket there
     # ssh -f keeps stderr open in the background, so do not capture it. ssh can
     # also connect without the shared socket, so look if it is there.
     try:
@@ -302,11 +314,10 @@ def vpn(name=None):
         print(f"\nVPN {label} is on, but it does not answer.")
         return pause()
     print(f"\nVPN {label} is on.")
-    offline = [host for host in hosts() if not connected(host)]
-    if offline:
-        print(f"Connecting to {', '.join(offline)} ...", flush=True)
+    if hosts():  # also the connected ones: a change of network can end a connection in silence
+        print(f"Connecting to {', '.join(hosts())} ...", flush=True)
         with ThreadPoolExecutor() as pool:
-            for host, ok in zip(offline, pool.map(connect, offline)):
+            for host, ok in zip(hosts(), pool.map(connect, hosts())):
                 print(f"{host}: " + ("connected" if ok else "does not answer"))
         refresh_all()
     time.sleep(1.5)

@@ -333,6 +333,16 @@ cat ~/builds
         self.assertIn("connected", w.run("connect", REMOTE).stdout)
         self.assertFalse(link.is_symlink())
 
+    def test_a_stuck_connection_is_replaced(self):
+        w = self.w
+        cache = w.home / f".cache/agents/host-{REMOTE}.json"
+        (w.home / "stuck").touch()
+        time.sleep(1)
+        before = json.loads(cache.read_text())["at"]
+        self.assertIn("connected", w.run("connect", REMOTE).stdout)
+        self.assertFalse((w.home / "stuck").exists(), "the stuck connection is still in use")
+        self.see(lambda: json.loads(cache.read_text())["at"] > before, "no new data", 25)
+
     def test_states_and_offline(self):
         w = self.w
         w.says(self.a, "Shall I?", home=self.far)

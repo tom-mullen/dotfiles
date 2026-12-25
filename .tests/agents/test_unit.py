@@ -385,6 +385,47 @@ class Layout(Base):
                     os.read(terminal, 4096)
         return False
 
+    def connect(self, checks, answer):
+        """Connect with a fake ssh. checks: the answers of "-O check". Return the result and the ssh commands."""
+        asked = []
+
+        def run(cmd, timeout=10, stdin=None):
+            asked.append(cmd[cmd.index("-O") + 1] if "-O" in cmd else "ask")
+            code = {"check": lambda: 0 if checks.pop(0) else 255, "ask": lambda: answer, "exit": lambda: 0}[asked[-1]]()
+            return subprocess.CompletedProcess(cmd, code, "", "")
+
+        def start(cmd, **_):
+            asked.append("start")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(m, "run", run), mock.patch.object(m.subprocess, "run", start):
+            return m.connect("box"), asked
+
+    def test_only_a_dead_connection_is_replaced(self):
+        self.assertEqual(self.connect([True], 0), (True, ["check", "ask"]))
+        self.assertEqual(self.connect([True, True], 255), (True, ["check", "ask", "check"]))  # too many sessions
+        self.assertEqual(self.connect([True, True], 124), (True, ["check", "ask", "exit", "start", "check"]))  # no answer
+        self.assertEqual(self.connect([True, False, True], 255), (True, ["check", "ask", "check", "exit", "start", "check"]))
+        m.private(m.SOCKETS)
+        socket_file = m.SOCKETS / "cm-box"
+        socket_file.touch()  # ssh crashed
+        self.assertEqual(self.connect([False, True], 0), (True, ["check", "start", "check"]))
+        self.assertFalse(socket_file.exists())
+
+    def test_two_connects_at_once_run_one_after_the_other(self):
+        busy, most = [], []
+
+        def slow(host):
+            busy.append(host)
+            most.append(len(busy))
+            time.sleep(0.2)
+            busy.pop()
+            return True
+
+        with mock.patch.object(m, "open_connection", slow), ThreadPoolExecutor() as pool:
+            self.assertEqual(list(pool.map(m.connect, ["box", "box", "box"])), [True] * 3)
+        self.assertEqual(most, [1, 1, 1])
+
     def test_an_earlier_key_does_not_close_a_message(self):
         pid, terminal = self.in_terminal("import time; print('READY', flush=True); time.sleep(0.8); m.pause()")
         self.read_until(terminal, b"READY")

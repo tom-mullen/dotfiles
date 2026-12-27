@@ -49,7 +49,7 @@ FAKE_SSH = """#!/bin/sh
 # real ssh, a command connects directly if there is no shared connection. The
 # file "direct" records that, because a background poll must never do it.
 root=$(cd "$(dirname "$0")/.." && pwd)
-[ -e "$root/remote-down" ] && exit 255
+[ -e "$root/remote-down" ] && { cat "$root/remote-down" >&2; exit 255; }
 [ -d "$root/remote" ] || { echo "no remote in this test" >&2; exit 255; }
 while [ $# -gt 0 ]; do
   case $1 in

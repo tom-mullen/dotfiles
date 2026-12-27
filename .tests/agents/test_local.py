@@ -543,8 +543,9 @@ class Local(unittest.TestCase):
             w.set_state(agent, "idle", ago=30 * DAY if 1 <= i <= 3 else 100 * i)
         w.attach("s00")
         self.see(lambda: "Recent" in w.sidebar()[0])
-        w.press("C-s", "f"), w.press("C-s", "f"), w.press("C-s", "f"), w.press("C-s", "f")
-        self.see(lambda: w.tab() == "All")
+        for tab in ("Need", "Busy", "Jobs", "All"):
+            w.press("C-s", "f")
+            self.see(lambda: w.tab() == tab, f"C-s f does not go to {tab}")
         self.see(lambda: any("3 older than 2w" in line for line in w.sidebar()))
         for i in (5, 12, 19):
             w.tmux("switch-client", "-t", f"=s{i:02}")
@@ -561,6 +562,7 @@ class Local(unittest.TestCase):
         w.session("home", "sh -c \"printf 'alpha beta\\\\nneedle\\\\n'; cat -v\"", "code/repo/a b")
         w.attach("home")
         self.see(lambda: w.sees("[home - main]"), "no branch in the status bar", 20)
+        self.see(lambda: "│alpha" in w.screen(), "no sidebar")  # it moves the word
         copied = lambda: (w.home / "clipboard").read_text()
         column = w.screen().split("\n")[0].index("alpha") + 2
         w.click(column, 1, times=2)

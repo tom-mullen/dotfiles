@@ -160,10 +160,11 @@ exec {w.home}/bin/ssh-box "$@"
         w.press("BTab")
         self.see(lambda: w.sees("folder on slow>"))
         w.press("Enter")
-        self.see(lambda: w.sees("slow does not answer. enter: connect"))
+        self.see(lambda: w.sees("slow is not connected: no reason given"))
         self.assertTrue((w.home / "tried").exists())
         w.press("Escape")
         self.see(lambda: not w.sees("folder on"))
+        time.sleep(0.4)  # a popup that closes still takes the keys
         (w.home / "master").unlink()
         w.press("C-n")
         self.see(lambda: w.sees("folder on local>"), "a machine that is not connected is the default")
@@ -183,7 +184,7 @@ exec {w.home}/bin/ssh-box "$@"
         w.program(w.home / "bin/wg-quick", f"""#!/bin/sh
 echo "$@" >> {w.home}/wg
 case $1 in
-  up) echo utun9 > {up}/$2.name; rm -f {w.home}/dead {w.home}/remote-down ;;
+  up) echo "[#] route add"; [ -e {w.home}/broken ] && {{ echo "no such interface" >&2; exit 3; }}; echo utun9 > {up}/$2.name; rm -f {w.home}/dead {w.home}/remote-down ;;
   down) rm {up}/$2.name ;;
 esac
 """)
@@ -218,6 +219,46 @@ esac
         time.sleep(0.5)
         w.press("x", "Up", "BSpace", "d", "Enter")
         self.see(lambda: calls()[-1] == "down WG" and w.sees("vpn work: off"), "it does not stop")
+        self.see(lambda: not w.sees("stop the VPN"))
+        (w.home / "broken").touch()
+        time.sleep(0.8)
+        w.press("v")
+        self.see(lambda: w.sees("wg-quick failed (exit 3): no such interface"), "the popup does not show the reason")
+        (w.home / "broken").unlink()
+        time.sleep(0.5)
+        w.press("r")
+        self.see(lambda: any("vpn work" in line and "off" not in line for line in w.sidebar()), "r does not try again")
+        self.see(lambda: not w.sees("start the VPN"))
+        w.program(w.home / "bin/wg-quick", f"""#!/bin/sh
+echo "$@" >> {w.home}/wg
+[ $1 = up ] && {{ echo utun9 > {up}/$2.name; echo "ssh: connect: timed out" > {w.home}/remote-down; rm -f {w.home}/master; }} || rm {up}/$2.name
+""")
+        time.sleep(0.8)
+        w.press("v")
+        self.see(lambda: w.sees("disconnect"))
+        time.sleep(0.5)
+        w.press("r", "Enter")
+        self.see(lambda: w.sees("connect: timed out") and w.sees("r = try again"), "no reason for the machine")
+        before = calls()
+        (w.home / "remote-down").unlink()
+        time.sleep(0.5)
+        w.press("r")
+        self.see(lambda: (w.home / "master").exists(), "r does not connect")
+        self.assertEqual(calls(), before, "r starts a VPN again that works")
+        self.see(lambda: not w.sees("ssh to"))
+        (w.home / "remote-down").write_text("ssh: connect: timed out\n")
+        (w.home / "master").unlink()
+        time.sleep(0.8)
+        w.press("v")
+        self.see(lambda: w.sees("disconnect"))
+        time.sleep(0.5)
+        w.press("r", "Enter")
+        self.see(lambda: w.sees("connect: timed out") and w.sees("r = try again"))
+        before = calls()
+        (w.home / "dead").touch()  # now the VPN stops working too
+        time.sleep(0.5)
+        w.press("r")
+        self.see(lambda: calls()[len(before):] == ["down WG", "up WG"], "r does not start the dead VPN")
 
     def test_build_server(self):
         w = self.w
@@ -343,6 +384,53 @@ cat ~/builds
         self.assertFalse((w.home / "stuck").exists(), "the stuck connection is still in use")
         self.see(lambda: json.loads(cache.read_text())["at"] > before, "no new data", 25)
 
+    def test_a_click_shows_the_connection(self):
+        w = self.w
+        (w.home / "remote-down").write_text("ssh: connect to host box port 22: Can't assign requested address\n")
+        (w.home / "master").unlink()
+        cache = w.home / f".cache/agents/host-{REMOTE}.json"
+        time.sleep(3)
+        data = json.loads(cache.read_text())
+        cache.write_text(json.dumps({**data, "at": data["at"] - 600}))
+        self.see(lambda: w.sees(f"⊘ {REMOTE}: click to connect"))
+        w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if "⊘" in line))
+        self.see(lambda: w.sees(f"CONNECT TO {REMOTE}") and w.sees("assign requested address") and w.sees("no free network ports"),
+                 "the popup does not show the reason")
+        (w.home / "remote-down").unlink()
+        time.sleep(0.5)
+        w.press("r")
+        self.see(lambda: w.sees("2 agents"), "r does not try again")
+        self.see(lambda: not w.sees("CONNECT TO"), "the popup stays open")
+        self.see(lambda: not any("⊘" in line for line in w.sidebar()))
+
+    def test_logins(self):
+        w = self.w
+        w.program(w.home / "bin/gcloud", f"""#!/bin/sh
+case "$*" in
+  *print-access-token) [ -e "{w.home}/in-$2" ] && {{ echo SECRET; exit; }}; cat {w.home}/why >&2; exit 1 ;;
+  *login) echo "$*" >> {w.home}/logins; [ -e {w.home}/refuse ] && exit 1; touch "{w.home}/in-$2" ;;
+esac
+""")
+        (w.home / ".config/gcloud").mkdir()
+        (w.home / "why").write_text("Reauthentication failed. Please run: gcloud auth login\n")
+        w.run("login-check")
+        self.see(lambda: w.sees("gcloud: logged out") and w.sees("gcloud apps: logged out"), "no rows for the logins")
+        (w.home / "refuse").touch()
+        w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if "gcloud apps" in line))
+        self.see(lambda: w.sees("the login failed (exit 1)"))
+        (w.home / "refuse").unlink()
+        time.sleep(0.5)
+        w.press("Escape")
+        self.see(lambda: not w.sees("the login failed"))
+        time.sleep(0.8)
+        w.click(8, 1 + next(i for i, line in enumerate(w.sidebar()) if "gcloud apps" in line))
+        self.see(lambda: w.sees("gcloud apps is logged in"))
+        self.assertEqual((w.home / "logins").read_text().split("\n")[:-1], ["auth application-default login"] * 2)
+        self.see(lambda: any("gcloud apps" in line and "out" not in line for line in w.sidebar()), "the row does not change")
+        self.see(lambda: w.sees("gcloud: logged out"), "the other login changes too")
+        for file in (w.home / ".cache/agents").iterdir():
+            self.assertFalse(file.is_file() and b"SECRET" in file.read_bytes(), f"a token is in {file}")
+
     def test_states_and_offline(self):
         w = self.w
         w.says(self.a, "Shall I?", home=self.far)
@@ -354,7 +442,6 @@ cat ~/builds
         data = json.loads(cache.read_text())
         cache.write_text(json.dumps({**data, "at": data["at"] - 600}))  # as if ten minutes went by
         self.see(lambda: w.sees(f"⊘ {REMOTE}: click to connect"), "the first tab does not say it")
-        self.assertTrue(w.sees(f"Nothing else ({REMOTE} offline)"))
         (w.home / "remote-down").unlink()
         self.see(lambda: not any("⊘" in line for line in w.sidebar()), seconds=25)
 

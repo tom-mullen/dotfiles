@@ -260,6 +260,86 @@ class Layout(Base):
                              ["⇄ vpn off: off, click to start", "⇄ vpn ok 12m", "⇄ vpn bad: no answer, click 12m"])
         self.assertEqual(m.vpn_lines({}), [])
 
+    def test_the_login_rows(self):
+        for width in (m.ROW_WIDTH, 60):
+            shown = text(m.login_lines({"gcloud": True, "gcloud apps": False, "other": None}, width))[1:]
+            self.assertEqual({m.cells(line) for line in shown}, {width})
+            self.assertEqual([line.strip() for line in shown],
+                             ["◆ gcloud", "◆ gcloud apps: logged out, click", "◆ other: cannot check it"])
+        self.assertEqual(m.login_lines({}), [])
+
+    def test_the_login_state(self):
+        for code, output, state in ((0, "", True), (1, "Reauthentication failed. Please run:\n $ gcloud auth login", False),
+                                    (1, "refreshing: HTTPSConnectionPool(host='x'): Max retries exceeded. Please run:\n $ gcloud auth login", None),
+                                    (1, "Your default credentials were not found. To set up Application Default Credentials, see https://x", False),
+                                    (124, "timed out", None)):
+            with mock.patch.object(m, "run", lambda *_, **__: subprocess.CompletedProcess([], code, output, "")):
+                self.assertIs(m.login_state("gcloud"), state, output)
+
+    def test_the_token_of_a_login_goes_nowhere(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "gcloud"
+            fake.write_text(f"#!/bin/sh\necho SECRET; echo SECRET-$CLOUDSDK_CORE_DISABLE_FILE_LOGGING > {folder}/log\n")
+            fake.chmod(0o755)
+            with mock.patch.object(m, "PATH_PREFIX", f"PATH={folder}:$PATH; "), mock.patch.object(m, "run", wraps=m.run) as run:
+                self.assertTrue(m.login_state("gcloud"))
+                self.assertEqual((Path(folder) / "log").read_text(), "SECRET-1\n")  # gcloud must not log its output
+                script = run.call_args[0][0]
+            self.assertNotIn("SECRET", m.run(script).stdout)
+
+    def test_damaged_logins(self):
+        self.addCleanup(m.LOGIN_STATES.unlink, missing_ok=True)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(m, "HOME", Path(folder)), mock.patch.object(m, "check_in_background"):
+            self.assertEqual(m.logins(), {})
+            (Path(folder) / ".config/gcloud").mkdir(parents=True)
+            m.private(m.CACHE)
+            for damaged in ("[]", "null", "3", "{"):
+                m.LOGIN_STATES.write_text(damaged)
+                self.assertEqual(m.logins(), {})
+            m.LOGIN_STATES.write_text('{"gcloud": true, "old": false}')
+            self.assertEqual(m.logins(), {"gcloud": True, "gcloud apps": None})
+
+    def test_the_focus_never_hides_the_cursor(self):
+        agents = [agent("IDLE", f"s{i:02}", 100, id=str(i)) for i in range(30)]
+        with mock.patch.dict(os.environ, {"TMUX_PANE": "%99"}), mock.patch.object(m, "terminal_colors", lambda: None):
+            for height in (24, 40):
+                with mock.patch.object(m.os, "get_terminal_size", lambda *_: os.terminal_size((36, height))):
+                    bar = m.Sidebar()
+                    bar.rows, bar.tab, bar.save = agents, "All", lambda: None
+                    for one in agents:
+                        bar.top, bar.cursor, bar.focused, bar.current = 0, None, False, m.key_of(one)
+                        bar.scroll_to(bar.current)
+                        bar.focus(True)
+                        frame = m.sidebar_frame(agents, {}, height, bar.top, bar.current, bar.cursor, width=35)[0]
+                        self.assertIn(("agent", bar.cursor), [line[:2] for line in frame[1:2 + bar.space()]], (height, one["session"]))
+
+    def test_the_steps_fit_in_a_small_popup(self):
+        for columns, height in ((62, 17), (46, 12), (20, 6), (8, 3)):
+            for closes in (True, False):
+                steps, written = m.Steps("TITLE"), []
+                steps.rows = [[f"ssh to box{i}", False, "connect to host box: timed out " + "漢字 " * 40, NOW, NOW] for i in range(6)]
+                with mock.patch.object(m.os, "get_terminal_size", lambda *_: os.terminal_size((columns, height))), \
+                        mock.patch.object(m.sys, "stdout") as out:
+                    out.write = written.append
+                    steps.draw(closes=closes)
+                shown = dict(re.findall(r"\x1b\[(\d+);1H(.*?)\x1b\[K", "".join(written)))
+                plain = {int(i): re.sub(r"\x1b\[[\d;]*m", "", line) for i, line in shown.items()}
+                self.assertLessEqual(max(plain), height)
+                self.assertLess(max(map(m.cells, plain.values())), columns)
+                if height > 6:
+                    self.assertIn("TITLE", plain[2])
+                    self.assertIn("esc = close" if closes else "please wait", plain[max(plain)])
+
+    def test_no_next_agent_at_the_bottom(self):
+        found = rows()
+        frame = m.sidebar_frame(found, {}, 40, 0)[0]
+        self.assertFalse(any("Next" in line for line in text(frame)))
+        self.assertEqual(len(frame), 40)
+        cursor = m.key_of(found[1])
+        with_cursor = m.sidebar_frame(found, {}, 40, 0, cursor=cursor)[0]
+        self.assertEqual(len(with_cursor), 40)
+        self.assertIn(("agent", cursor), [line[:2] for line in with_cursor[-7:]])  # the details of the chosen agent stay
+
     def test_the_build_server_rows(self):
         def build(name, status, since, end=0, owner=""):
             return {"name": name, "status": status, "run": name, "since": since, "end": end, "owner": owner}
@@ -374,6 +454,7 @@ class Layout(Base):
         while word not in seen:
             self.assertTrue(select.select([terminal], [], [], 10)[0], f"no {word} in {seen}")
             seen += os.read(terminal, 4096)
+        return seen
 
     def ended(self, pid, terminal, seconds):
         """Read the terminal too: a process waits at its end until its output is read."""
@@ -399,7 +480,7 @@ class Layout(Base):
             return subprocess.CompletedProcess(cmd, 0)
 
         with mock.patch.object(m, "run", run), mock.patch.object(m.subprocess, "run", start):
-            return m.connect("box"), asked
+            return m.connect("box")[0], asked
 
     def test_only_a_dead_connection_is_replaced(self):
         self.assertEqual(self.connect([True], 0), (True, ["check", "ask"]))
@@ -411,6 +492,14 @@ class Layout(Base):
         socket_file.touch()  # ssh crashed
         self.assertEqual(self.connect([False, True], 0), (True, ["check", "start", "check"]))
         self.assertFalse(socket_file.exists())
+
+    def test_the_reason_of_a_failure(self):
+        def start(cmd, stderr=None, **_):
+            stderr.write("Warning: something\nssh: connect to host box port 22: Can't assign requested address\nConnection closed by UNKNOWN port 65535\n")
+            return subprocess.CompletedProcess(cmd, 255)
+
+        with mock.patch.object(m, "connected", lambda host: False), mock.patch.object(m.subprocess, "run", start):
+            self.assertEqual(m.connect("box"), (False, "connect to host box port 22: Can't assign requested address"))
 
     def test_two_connects_at_once_run_one_after_the_other(self):
         busy, most = [], []
@@ -425,6 +514,23 @@ class Layout(Base):
         with mock.patch.object(m, "open_connection", slow), ThreadPoolExecutor() as pool:
             self.assertEqual(list(pool.map(m.connect, ["box", "box", "box"])), [True] * 3)
         self.assertEqual(most, [1, 1, 1])
+
+    def test_the_steps(self):
+        pid, terminal = self.in_terminal("""import time
+steps = m.Steps("TITLE")
+print(steps.run({"first": lambda: (True, "fine")}))
+print(steps.run({"ssh second": lambda: (False, "Can't assign requested address " + "long " * 30 + "END"), "third": lambda: 1 / 0}))
+print("KEY", steps.end(False, v="more"))
+steps.run({"slow": lambda: time.sleep(60)})""")
+        seen = self.read_until(terminal, b"v = more")
+        for word in (b"fine", b"END", b"no free network ports", b"ZeroDivisionError"):
+            self.assertIn(word, seen)
+        time.sleep(0.3)
+        os.write(terminal, b"xv")
+        self.read_until(terminal, b"KEY v")
+        self.read_until(terminal, b"slow")
+        os.write(terminal, b"\x1b")
+        self.assertTrue(self.ended(pid, terminal, 5), "escape waits for the step")
 
     def test_an_earlier_key_does_not_close_a_message(self):
         pid, terminal = self.in_terminal("import time; print('READY', flush=True); time.sleep(0.8); m.pause()")

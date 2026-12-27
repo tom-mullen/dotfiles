@@ -15,6 +15,7 @@
   agents list [--all]    print the table
   agents connect [HOST]  open the shared SSH connection to the remotes
   agents vpn [NAME]      start, reconnect or stop a WireGuard VPN
+  agents login [NAME]    log in to gcloud, or to "gcloud apps" (what programs use)
   agents builds [RUN]    the build server: its builds, and graphs of its CPU and
                          RAM. With RUN: the log of that build
   agents do [HOST [ACT]] run a helper on a remote (gcloud login, unlock, ...)
@@ -58,6 +59,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import textwrap
 import threading
@@ -75,7 +77,7 @@ VIEW = CACHE / "sidebar.json"
 HISTORY = CACHE / "history.json"
 AGENT = "claude"  # the command that starts an agent
 KNOWN = CACHE / "known.json"
-VPNS = CACHE / "vpn.json"
+VPNS, LOGIN_STATES = CACHE / "vpn.json", CACHE / "logins.json"
 BUILDS, BUILD_STATS = CACHE / "builds.json", CACHE / "build-stats.json"
 # The folders of wg-quick: NAME.conf, and NAME.name while NAME is up.
 VPN_CONF, VPN_UP = map(Path, os.environ.get(
@@ -187,7 +189,8 @@ def connected(host):
 
 def connect(host):
     """Open the shared connection. It can cause a 1Password prompt, so only
-    commands that the user starts call this, never the background poll."""
+    commands that the user starts call this, never the background poll. Return
+    (True, "") or (False, the reason)."""
     private(CACHE)
     with open(CACHE / f"connect-{host}.lock", "w") as lock:  # two at once would leave an ssh process
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -202,18 +205,21 @@ def open_connection(host):
         # example with too many sessions.
         code = on(host, "true", timeout=8).returncode
         if code == 0 or code != 124 and connected(host):
-            return True
+            return True, ""
         run(ssh(host, "-O", "exit"), timeout=3)
     (SOCKETS / f"cm-{host}").unlink(missing_ok=True)  # after a crash, ssh cannot make its socket there
-    # ssh -f keeps stderr open in the background, so do not capture it. ssh can
-    # also connect without the shared socket, so look if it is there.
-    try:
-        return subprocess.run(
-            ssh(host, "-o", "ControlMaster=yes", "-o", "ControlPersist=yes", "-o", "BatchMode=yes", "-fN"),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-        ).returncode == 0 and connected(host)
-    except subprocess.TimeoutExpired:
-        return False
+    # ssh -f keeps stderr open in the background, so it is a file and not a pipe.
+    # ssh can also connect without the shared socket, so look if it is there.
+    with tempfile.TemporaryFile("w+", errors="replace") as errors:
+        try:
+            if subprocess.run(
+                ssh(host, "-o", "ControlMaster=yes", "-o", "ControlPersist=yes", "-o", "BatchMode=yes", "-fN"),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, timeout=30,
+            ).returncode == 0 and connected(host):
+                return True, ""
+            return False, reason(errors)
+        except subprocess.TimeoutExpired:
+            return False, "no answer in 30 seconds. Does 1Password wait for you?"
 
 
 def on(host, script, timeout=10, stdin=None):
@@ -291,36 +297,233 @@ def vpn(name=None):
         if answer not in ("r", "d"):
             return
         stop = answer == "d"
-    print(f"\nVPN {label}: {'disconnect' if stop else 'reconnect' if state['up'] else 'connect'}\n", flush=True)
-
     def quick(action):
-        return subprocess.call(["sh", "-c", PATH_PREFIX + f'exec wg-quick {action} "$0"', name])
+        with tempfile.TemporaryFile("w+", errors="replace") as output:  # not a pipe: wg-quick leaves a process that keeps it open
+            code = subprocess.call(["sh", "-c", PATH_PREFIX + f'exec wg-quick {action} "$0"', name],
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            return code == 0, "" if code == 0 else f"wg-quick failed (exit {code}): {reason(output)}"
 
-    if subprocess.call(["sudo", "-v"]) != 0:
-        sys.exit("agents: nothing changed, sudo did not accept the password")
-    down = quick("down") if state["up"] else 0
-    failed = down if stop else quick("up")  # up can also succeed after a failed down
-    for _ in range(5):
+    def wait_for_answer():
+        for _ in range(5):
+            if vpn_state(name)["answers"] is not False:
+                return True, ""
+        return False, "the VPN is on, but its server does not answer"
+
+    works = False
+    while True:
+        steps = Steps(f"VPN {label}")
+        if not works:  # else only a machine failed, so leave the VPN alone
+            print("\x1b[2J\x1b[H", end="", flush=True)
+            if subprocess.call(["sudo", "-v"]) != 0:
+                sys.exit("agents: nothing changed, sudo did not accept the password")
+            # Escape does not stop wg-quick, because that would leave half a VPN.
+            good = not state["up"] or steps.run({"stop the VPN": lambda: quick("down")}, closes=False)
+            if not stop:  # the start can also succeed after a stop that failed
+                good = works = (steps.run({"start the VPN": lambda: quick("up")}, closes=False)
+                                and steps.run({"answer from the VPN": wait_for_answer}))
+            check_vpns()
+        if works:
+            good = connect_steps(steps, hosts())
+        if good is None or steps.end(good) != "r":
+            return
         state = vpn_state(name)
-        if stop or failed or state["answers"] is not False:
-            break
-    check_vpns()
-    if failed:
-        print(f"\nVPN {label}: wg-quick failed (exit {failed})")
-        return pause()
-    if stop:
-        return
-    if state["answers"] is False:
-        print(f"\nVPN {label} is on, but it does not answer.")
-        return pause()
-    print(f"\nVPN {label} is on.")
-    if hosts():  # also the connected ones: a change of network can end a connection in silence
-        print(f"Connecting to {', '.join(hosts())} ...", flush=True)
-        with ThreadPoolExecutor() as pool:
-            for host, ok in zip(hosts(), pool.map(connect, hosts())):
-                print(f"{host}: " + ("connected" if ok else "does not answer"))
-        refresh_all()
-    time.sleep(1.5)
+        works = works and state["up"] and state["answers"] is not False
+
+
+# ---- logins ----------------------------------------------------------------
+
+# name: (a command that works only with a login, the command to log in)
+LOGINS = {
+    "gcloud": ("gcloud auth print-access-token", "gcloud auth login"),
+    "gcloud apps": ("gcloud auth application-default print-access-token", "gcloud auth application-default login"),
+}
+
+
+def login_state(name):
+    """True, False, or None if unknown. The command prints a token. It must not
+    stay anywhere, and gcloud also writes its output to a log file."""
+    done = run(["sh", "-c", PATH_PREFIX + f"CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1 exec {LOGINS[name][0]} 2>&1 >/dev/null"], timeout=40)
+    if done.returncode == 0:
+        return True
+    # Without a network, gcloud also says "Please run: gcloud auth login".
+    offline = re.search("Max retries|HTTPS?Connection|timed out|Unable to find the server|resolve", done.stdout)
+    return False if re.search("login|credentials were not found", done.stdout) and not offline else None
+
+
+def logins():
+    """The last known states, or {} if the user does not use gcloud."""
+    if not (HOME / ".config/gcloud").is_dir():
+        return {}
+    with contextlib.suppress(OSError):
+        check_in_background("login-check", 300)
+    with contextlib.suppress(OSError, ValueError):
+        states = json.loads(LOGIN_STATES.read_text())
+        return {name: states.get(name) for name in LOGINS} if isinstance(states, dict) else {}
+    return {}
+
+
+def check_logins():
+    with ThreadPoolExecutor() as pool:
+        write_atomic(LOGIN_STATES, dict(zip(LOGINS, pool.map(login_state, LOGINS))))
+
+
+def login(name=None):
+    """In a popup. gcloud opens the browser itself."""
+    if not name:
+        states = logins()
+        name = next((n for n in LOGINS if states.get(n) is False), None) or choose("login", LOGINS)
+    if name not in LOGINS:
+        sys.exit(f"agents: unknown login {name}")
+    print(f"{name}: looking at the login ...", flush=True)
+    if login_state(name) and read_line(f"\n{name} is logged in.\n\nEnter = log in again. Esc = close ") is None:
+        return check_logins()
+    print(f"\n{name}: log in, in the browser. C-c = cancel\n", flush=True)
+    code = subprocess.call(["sh", "-c", PATH_PREFIX + LOGINS[name][1]])
+    check_logins()
+    if code == 0:
+        print(f"\n{name} is logged in.")
+        if build_script():  # it can need this login
+            check_in_background("build-check", 0)
+        return time.sleep(1.5)
+    print(f"\n{name}: the login failed (exit {code})")
+    pause()
+
+
+# ---- progress --------------------------------------------------------------
+
+HINTS = {
+    "assign requested address": "This computer has no free network ports, so it cannot open a connection. A restart of it helps.",
+    "Permission denied": "The machine does not accept the ssh key. Is 1Password open and unlocked?",
+    "Host key verification failed": "The key of the machine is unknown or has changed. Find out why before you connect.",
+    "timed out": "The machine is off, or this network does not reach it.",
+    "No route to host": "The machine is off, or this network does not reach it.",
+    "resolve hostname": "The name of the machine is unknown. Look in ~/.ssh/config.",
+}
+
+
+def reason(file):
+    """The line of an error output that says most: a known problem, or the last line."""
+    file.seek(0)
+    lines = [clean(line.removeprefix("ssh: ")) for line in file.read().strip().splitlines()]
+    return next((line for line in reversed(lines) if any(text in line for text in HINTS)), lines[-1] if lines else "no reason given")
+
+
+def wrapped(text, width):
+    """textwrap counts characters, and a wide one needs two columns."""
+    return textwrap.wrap(text, max(10, width if cells(text) == len(text) else width // 2))
+
+
+class Steps:
+    """Shows in a popup what happens, with the time and the error of each step."""
+
+    def __init__(self, title):
+        self.title, self.rows = title, []  # a row is [name, True, False or None while it runs, note, start, end]
+
+    def draw(self, *keys, note="", closes=True):
+        size = os.get_terminal_size()
+        width, space = size.columns - 1, max(1, size.lines - 5)  # without the title and the keys
+        lines, short = [], []
+        for name, good, text, start, end in self.rows:
+            mark, style = {None: ("❯", "36"), True: ("✓", "32")}.get(good, ("!", "31"))
+            took = (end or time.time()) - start
+            row = [(f"1;{style}", f"   {mark} "), ("", filled(name, 26)), (SOFT, f"{took:>4.0f}s   " if took >= 1 else " " * 8)]
+            short.append([*row, (style if good is False else SOFT, text)])
+            if good is False and cells(text) > width - 39:  # an error must be readable
+                lines += [row, *([(style, f"     {part}")] for part in wrapped(text, width - 6))]
+            else:
+                lines.append(short[-1])
+        # The hints are about ssh. Other programs can use the same words.
+        hints = dict.fromkeys(hint for row in self.rows if row[1] is False and row[0].startswith("ssh ")
+                              for text, hint in HINTS.items() if text in row[2])
+        end = [line for hint in [*hints, *([note] if note else [])]
+               for line in ([], *([("1", f"  {part}")] for part in wrapped(hint, width - 4)))]
+        if len(lines) + len(end) > space:
+            lines = short
+        lines = [*lines, *end][:space]
+        sys.stdout.write("\x1b[?2026h\x1b[?25l" + paint(
+            [[], [("1", f"  {self.title}")], [], *lines, [], popup_keys(*keys) if closes else [(SOFT, "  please wait")]],
+            width, size.lines) + "\x1b[?2026l")
+        sys.stdout.flush()
+
+    def run(self, jobs, note="", closes=True):
+        """Run the jobs {name: function} at the same time. A function returns
+        (good, text). Return if all are good, or None after Escape."""
+        def work(row, job):
+            try:
+                good, text = job()
+            except Exception as error:
+                good, text = False, repr(error)
+            row[2:] = [text, row[3], time.time()]
+            row[1] = bool(good)  # last, because it ends the step
+
+        rows = [[name, None, "", time.time(), 0] for name in jobs]
+        self.rows += rows
+        for row, job in zip(rows, jobs.values()):
+            threading.Thread(target=work, args=(row, job), daemon=True).start()
+        try:
+            with single_keys() if closes else contextlib.nullcontext():
+                while any(row[1] is None for row in rows):
+                    self.draw(note=note, closes=closes)
+                    if not closes:
+                        time.sleep(0.2)
+                    elif CLOSE_KEYS & set(pressed_keys(0.2)):
+                        return None
+                self.draw(closes=closes)
+        finally:
+            sys.stdout.write("\x1b[?25h")
+            if not closes:  # a key from this time must not close the next step
+                termios.tcflush(0, termios.TCIFLUSH)
+        return all(row[1] for row in rows)
+
+    def end(self, good, **keys):
+        """Leave a good result for a moment. Else wait for a key: r, or one of keys."""
+        with single_keys():
+            if good:
+                self.draw()
+                pressed_keys(1.5)
+                return ""
+            self.draw("r = try again", *(f"{key} = {text}" for key, text in keys.items()))
+            termios.tcflush(0, termios.TCIFLUSH)  # a key from before the message must not close it
+            while True:
+                for key in pressed_keys():
+                    if key in CLOSE_KEYS or key == "r" or key in keys:
+                        return key
+
+
+def connect_steps(steps, names):
+    def look(host):
+        refresh(host)
+        data = cached(host) or {"at": 0, "rows": []}
+        if time.time() - data["at"] > STALE:
+            return False, "no answer from tmux and agents"
+        return True, f"{sum(r['id'] is not None for r in data['rows'])} agents"
+
+    good = steps.run({f"ssh to {host}": lambda host=host: connect(host) for host in names}, "1Password can ask you to approve it.")
+    if good is None:
+        return None
+    up = [host for host in names if connected(host)]
+    seen = steps.run({f"agents on {host}": lambda host=host: look(host) for host in up})
+    return None if seen is None else good and seen
+
+
+def connect_popup(host):
+    def look(name):
+        state = vpn_state(name)
+        problem = "off" if not state["up"] else "no answer" if state["answers"] is False else ""
+        off.extend([name] if problem else [])
+        return not problem, problem
+
+    while True:
+        steps, off = Steps(f"CONNECT TO {host}"), []
+        good = steps.run({f"VPN {vpn_label(name)}": lambda name=name: look(name) for name in vpn_names()})
+        good = None if good is None else connect_steps(steps, [host])
+        if good is None:
+            return
+        key = steps.end(good, **({"v": "start the VPN"} if off else {}))
+        if key == "v":
+            return vpn(off[0] if len(off) == 1 else None)
+        if key != "r":
+            return
 
 
 # ---- the build server ------------------------------------------------------
@@ -821,8 +1024,7 @@ class BuildPopup:
         note = "refreshing ..." if waits else "" if check.result() or not since else f"no answer, data from {clock(since, '%d %b %H:%M')}"
         rows = (builds_screen(self.known, self.run_id, width, size.lines, note, waits) if self.view == "Builds" else
                 stats_screen(self.stats, self.known, self.uptime, width, size.lines, note, waits))
-        text = "".join(f"\x1b[{i + 1};1H" + "".join(f"\x1b[0;{style or 0}m{part}" for style, part in fitted(row, width)) + "\x1b[0m\x1b[K"
-                       for i, row in enumerate(rows[:size.lines])) + "\x1b[J"
+        text = paint(rows, width, size.lines)
         if text != self.drawn:
             sys.stdout.write(f"\x1b[?2026h{text}\x1b[?2026l")
             sys.stdout.flush()
@@ -901,6 +1103,12 @@ def fitted(segments, width):
         part = cut(part, width, "")
         width -= cells(part)
         yield style, part
+
+
+def paint(rows, width, height):
+    """The complete screen as text. Each row is a list of (style, text)."""
+    return "".join(f"\x1b[{i + 1};1H" + "".join(f"\x1b[0;{style or 0}m{part}" for style, part in fitted(row, width)) + "\x1b[0m\x1b[K"
+                   for i, row in enumerate(rows[:height])) + "\x1b[J"
 
 
 def show_until_escape(command):
@@ -1335,7 +1543,7 @@ def table(show_all=False, client=""):
 # A change of state changes a mark, and never moves a row.
 
 TAGS = {"WAIT": "1;31;7", "ASKS": "1;35;7", "DONE": "1;33;7", "BUSY": "1;36", "JOBS": "36"}
-OFFLINE, VPN, BUILD = "⊘", "⇄", "▣"
+OFFLINE, VPN, BUILD, LOGIN = "⊘", "⇄", "▣", "◆"
 SYMBOLS = {"WAIT": "●", "ASKS": "?", "DONE": "✓", "BUSY": "❯", "JOBS": "&"}
 # These do not fade: they must be easy to see while the user works in a pane.
 LOUD = {style for state in ("WAIT", "ASKS", "DONE") for style in (TAGS[state], TAGS[state].replace(";7", ""))}
@@ -1344,7 +1552,6 @@ LEGEND = {"WAIT": "wait", "ASKS": "asks", "DONE": "done", "BUSY": "busy", "JOBS"
 # are on, CURSOR is where the keyboard is.
 GREY, HERE, CURSOR = "2", "1;30;42", "1;7"
 OPACITY = 0.4  # of the sidebar without the focus, and of the other panes when it has the focus
-AROUND = 10  # rows of the sidebar that are not the list
 ON_TABS = "tabs"  # the cursor value when it is on the tabs, above the list
 ROW_WIDTH = SIDEBAR_WIDTH - 1
 # The tabs: name, and the states it shows. "Recent" shows all agents of all
@@ -1587,6 +1794,14 @@ def vpn_lines(states, width=ROW_WIDTH):
     return lines
 
 
+def login_lines(states, width=ROW_WIDTH):
+    lines = [("blank", None, False, [])] if states else []
+    for name, good in states.items():
+        style, note = {True: (GREY, ""), False: ("1;35", ": logged out, click")}.get(good, ("", ": cannot check it"))
+        lines.append(("login", name, False, [("32" if good else style, f" {LOGIN} "), (style, filled(name + note, width - 3))]))
+    return lines
+
+
 def build_lines(server, width=ROW_WIDTH):
     """The build server, then the builds that run and the last ones that ended on this day."""
     if not server:
@@ -1620,16 +1835,21 @@ def tab_labels(rows, offline, width=ROW_WIDTH):
     return out
 
 
+def around(cursor):
+    """The number of rows that are not the list. With a cursor, also 3 about its agent."""
+    return 10 if cursor else 7
+
+
 def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_old=False, tab="All",
-                  lost=0, closing=None, width=ROW_WIDTH, vpn_states={}, build_server={}):
+                  lost=0, closing=None, width=ROW_WIDTH, vpn_states={}, build_server={}, login_states={}):
     """The complete screen as (kind, target, needs you, segments) per row, and
     the corrected scroll offset."""
     lines = sidebar_list(rows, offline, current, cursor, show_old, tab, width)
-    lines = lines + build_lines(build_server, width) + vpn_lines(vpn_states, width)
+    lines = lines + build_lines(build_server, width) + vpn_lines(vpn_states, width) + login_lines(login_states, width)
     if lost:
         lines = [("restore", None, False, [("1;30;43", f"C-s R: reopen {lost} lost agent{'s' if lost > 1 else ''}")]),
                  ("blank", None, False, []), *lines]
-    space = max(1, height - AROUND)
+    space = max(1, height - around(cursor))
     top = max(0, min(top, len(lines) - space))
     urgent_states = {r["state"] for r in rows if needs_you(r, offline)}
     loud = TAGS[min(urgent_states, key=ORDER.index, default="DONE")]
@@ -1652,28 +1872,19 @@ def sidebar_frame(rows, offline, height, top, current=None, cursor=None, show_ol
     shown = lines[top:top + space]
     frame += shown + [("blank", None, False, [])] * (space - len(shown))
     frame.append(overflow("v", lines[top + space:], "below"))
-    if cursor == ON_TABS:
-        about, kind, prefix, empty = None, "", "", f"Tab: {tab}"
-    elif cursor:
-        about = next((r for r in rows if key_of(r) == cursor), None)
-        kind, prefix, empty = "agent", "", ""
-    else:
-        about = next_agent(rows, offline, current)
-        kind, prefix, empty = "next", "Next: ", "Nothing else needs you."
-        if offline:
-            empty = cut(f"Nothing else ({', '.join(offline)} offline)", width)
+    about = next((r for r in rows if key_of(r) == cursor), None)
     if about:
         text = detail_text(about)
         wrapped = textwrap.wrap(text, width - 2) or [""]
-        detail = [f"{prefix}{short(place(about), width - 18)}  {about['state']}  {age(about['since'])}", "  " + wrapped[0],
+        detail = [f"{short(place(about), width - 18)}  {about['state']}  {age(about['since'])}", "  " + wrapped[0],
                   "  " + cut(" ".join(wrapped[1:]), width - 2)]
     else:
-        detail = [empty, "", ""]
+        detail = [f"Tab: {tab}" if cursor == ON_TABS else "", "", ""] if cursor else []
     if closing and about:
         busy = "It is BUSY. " if about["state"] == "BUSY" else ""
         alone = sum((r["host"], r["session"]) == (about["host"], about["session"]) for r in rows if r["id"]) == 1
         detail = [f"Close {short(place(about), width - 8) if alone else cut(about['title'], width - 8)}?", f"  {busy}C-s R can reopen it.", "  y: close   other key: keep"]
-    frame += [(kind if about else "blank", cursor, False, [("1;31" if closing and i == 0 else "1" if i == 0 else "", text)]) for i, text in enumerate(detail)]
+    frame += [("agent" if about else "blank", cursor, False, [("1;31" if closing and i == 0 else "1" if i == 0 else "", text)]) for i, text in enumerate(detail)]
     gap = ("blank", None, False, [])
     frame += [gap, ("keys", None, False, [(GREY, "C-s ?  shortcuts")]), gap]
     frame.append(("blank", None, False, [part for state, word in LEGEND.items()
@@ -1783,7 +1994,7 @@ class Sidebar:
     def __init__(self):
         self.pane = os.environ["TMUX_PANE"]
         self.rows, self.offline, self.top, self.show_old, self.tab = [], {}, 0, False, next(iter(TABS))
-        self.vpns, self.builds = {}, {}
+        self.vpns, self.builds, self.logins = {}, {}, {}
         self.current, self.cursor, self.focused, self.shown = None, None, False, False
         self.window = self.session = ""
         self.layout = self.pane_width = self.view_time = self.drawn_size = None
@@ -1805,7 +2016,7 @@ class Sidebar:
             view = json.loads(VIEW.read_text())
             self.rows, self.offline = view["rows"], view["offline"]
             self.top, self.show_old, self.tab = view["top"], view["show_old"], view["tab"]
-            self.lost, self.vpns, self.builds = view["lost"], view["vpns"], view["builds"]
+            self.lost, self.vpns, self.builds, self.logins = view["lost"], view["vpns"], view["builds"], view["logins"]
             self.view_time = stamp
         self.current = find_current(self.rows, self.window, self.session)
         return True
@@ -1813,7 +2024,7 @@ class Sidebar:
     def save(self):
         view = {"rows": self.rows, "offline": self.offline, "top": self.top, "show_old": self.show_old,
                 "tab": self.tab, "lost": self.lost, "vpns": self.vpns,
-                "builds": self.builds}
+                "builds": self.builds, "logins": self.logins}
         with contextlib.suppress(FileNotFoundError, ValueError):
             if json.loads(VIEW.read_text()) == view:
                 return
@@ -1837,7 +2048,7 @@ class Sidebar:
         if self.shown or not self.rows:
             refresh_in_background()
             self.rows, self.offline = snapshot()
-            self.vpns, self.builds = vpns(), builds()
+            self.vpns, self.builds, self.logins = vpns(), builds(), logins()
             self.lost = sum(a["why"] == "restart" for _, _, a in lost_agents())
         if self.shown and (fresh := news(self.rows, self.offline)):
             sys.stdout.write(notification(fresh))
@@ -1874,6 +2085,7 @@ class Sidebar:
             self.cursor = self.closing = None
         elif not self.focused:
             self.cursor = self.current if self.current in keys else next(iter(keys), ON_TABS)
+            self.scroll_to(self.cursor)  # the list has less space now
         elif self.cursor not in [ON_TABS, *keys]:
             # The agent left this tab. Stay at the same place, and for a moment
             # ignore keys that were meant for that agent.
@@ -1890,7 +2102,7 @@ class Sidebar:
 
     def lines(self):
         return (sidebar_list(self.rows, self.offline, self.current, self.cursor, self.show_old, self.tab, self.width())
-                + build_lines(self.builds, self.width()) + vpn_lines(self.vpns, self.width()))
+                + build_lines(self.builds, self.width()) + vpn_lines(self.vpns, self.width()) + login_lines(self.logins, self.width()))
 
     def keys(self):
         return [target for kind, target, _, _ in self.lines() if kind == "agent"]
@@ -1899,7 +2111,7 @@ class Sidebar:
         return max(24, os.get_terminal_size().columns - 1)
 
     def space(self):
-        return max(1, os.get_terminal_size().lines - AROUND)
+        return max(1, os.get_terminal_size().lines - around(self.cursor))
 
     def scroll_to(self, key):
         lines = [None] * 2 * bool(self.lost) + self.lines()
@@ -1920,12 +2132,12 @@ class Sidebar:
         size = os.get_terminal_size()
         self.frame, self.top = sidebar_frame(self.rows, self.offline, size.lines, self.top,
                                              self.current, self.cursor, self.show_old, self.tab,
-                                             self.lost, self.closing, self.width(), self.vpns, self.builds)
+                                             self.lost, self.closing, self.width(), self.vpns, self.builds, self.logins)
         out = []
         for kind, _, _, segments in self.frame:
             left, text = size.columns - 1, ""
             for style, part in segments:
-                if not self.focused and (kind in ("blank", "host", "vpn", "build") or style not in LOUD):
+                if not self.focused and (kind in ("blank", "host", "vpn", "build", "login") or style not in LOUD):
                     style = faded(style, self.colors)
                 part = cut(part, left, "")
                 text += f"\x1b[0;{style or 0}m{part}"
@@ -1975,8 +2187,6 @@ class Sidebar:
             else:
                 self.back()
                 self.start(ME, "go", target)
-        elif kind == "next":
-            self.start(ME, "next")
         elif kind == "host" and target in self.offline:
             self.connect(target)
         elif kind == "host" and column > self.width() - 6:
@@ -1985,6 +2195,8 @@ class Sidebar:
             self.popup(kind)
         elif kind == "vpn":
             self.popup("vpn", target)
+        elif kind == "login":
+            self.popup("login", target)
         elif kind == "build":
             self.popup("builds", *([target] if target else []))
         elif kind == "tabs":
@@ -1998,8 +2210,7 @@ class Sidebar:
             self.scroll(target * (self.space() - 2))
 
     def connect(self, host):
-        say(self.client(), f"connecting to {host} ...")
-        self.start(ME, "connect", "--tell", host)
+        self.popup("connect-popup", host)
 
     def close(self):
         key, agent, _ = self.closing
@@ -2071,6 +2282,8 @@ class Sidebar:
             self.popup("pick")
         elif key == "v":
             self.popup("vpn")
+        elif key == "g":
+            self.popup("login")
         elif key in ("b", "B"):
             self.popup("builds")
         elif key == "o":
@@ -2306,11 +2519,15 @@ def pick(client):
     host = key.partition("|")[0]
     if lines[0] == "ctrl-o":
         helper(None if host == LOCAL else host)
-    elif key.endswith("|") or (host != LOCAL and not connect(host)):
-        print(f"{host}: not connected. Check the network, then run: ssh {host}")
-        pause()
-    else:
+        return
+    if key.endswith("|"):  # a host that is offline
+        return connect_popup(host)
+    good, problem = connect(host) if host != LOCAL else (True, "")
+    if good:
         go(key, client)
+    else:
+        print(f"{host} is not connected: {problem}")
+        pause()
 
 
 def preview(key):
@@ -2467,11 +2684,12 @@ def choose_folder(host, query=""):
         elif not up:
             print(f"Connecting to {host} ... Ctrl-C = cancel", flush=True)
             try:
-                if connect(host):
+                good, problem = connect(host)
+                if good:
                     refresh(host)
                     lists |= folder_lists([host])
                 else:
-                    note = f"{host} does not answer"
+                    note = f"{host} is not connected: {problem.rstrip('.')}"
             except KeyboardInterrupt:
                 pass
         elif key == "ctrl-r":
@@ -2620,7 +2838,7 @@ def forget(picked):
 
 def reopen(host, agents):
     """Return the agents that could not be reopened, as (id, reason)."""
-    if host != LOCAL and not connect(host):
+    if host != LOCAL and not connect(host)[0]:
         return [(i, f"{host}/{a['session']}: {host} is offline") for i, a in agents.items()]
     taken = set(on(host, PATH_PREFIX + "tmux list-sessions -F '#{session_name}'").stdout.split("\n"))
     names, problems = {}, []
@@ -2870,8 +3088,9 @@ def op_token(host, folder):
     token = run(["pbpaste"]).stdout.strip()
     if not re.fullmatch(r"ops_[A-Za-z0-9_=-]{200,}", token):
         sys.exit("agents: the clipboard does not hold a complete service account token (ops_...)")
-    if host != LOCAL and not connect(host):
-        sys.exit(f"agents: cannot connect to {host}")
+    good, problem = connect(host) if host != LOCAL else (True, "")
+    if not good:
+        sys.exit(f"agents: cannot connect to {host}: {problem}")
     if on(host, f'[ -d "$HOME/{name}" ]').returncode != 0:
         sys.exit(f"agents: {host} has no folder ~/{name}")
     wrapper = (Path(ME).parent / "op-agent").read_text()
@@ -2908,6 +3127,8 @@ IN THE SIDEBAR
   o       helpers on its machine          q       hide the sidebar everywhere
   C-k     to the top of the inbox         S-Left S-Right  change the width
   v       VPN: start, reconnect or stop. A click on the VPN row does the same.
+  g       log in to gcloud, or to gcloud apps (what programs use). A click on
+          the row does the same.
   b       build server: its builds with their logs, and graphs of its CPU and
           RAM. A click on its row does the same, and a click on a build shows its log.
 
@@ -2916,14 +3137,14 @@ MARKS
   ✓  done, and you did not look yet       ❯  busy
   &  background jobs run                  ⊘  machine is offline, its agents are grey
   ⇄  a VPN (WireGuard)                    ▣  the build server, with its builds:
-                                          ❯ runs  ✓ succeeded  ! failed or stopped
+  ◆  a login of gcloud                       ❯ runs  ✓ succeeded  ! failed or stopped
   green row  you are here                 white row  the cursor
 """
 
 # tmux covers the pane of the user with the output of these commands, and a
 # popup closes at once after an error. So both show an error in their own way.
 FROM_KEYS = {"next", "back", "break", "left", "sidebar", "filter", "go", "session-changed", "sidebar-ensure"}
-IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys", "vpn", "builds"}
+IN_POPUPS = {"pick", "new", "do", "restore", "reply", "keys", "vpn", "login", "connect-popup", "builds"}
 
 
 def run_main():
@@ -2983,18 +3204,19 @@ def main():
     elif cmd == "refresh":
         refresh_all()
     elif cmd == "connect":
-        tell = args[:1] == ["--tell"]
-        names = args[tell:] or hosts()
+        names = args or hosts()
         with ThreadPoolExecutor() as pool:
-            for host, ok in zip(names, pool.map(connect, names)):
-                print(f"{host}: " + ("connected" if ok else "failed"))
-                if tell:
-                    bad = [vpn_label(n) for n, s in ({} if ok else vpns()).items() if not s["up"] or s["answers"] is False]
-                    say(client, f"{host} is connected" if ok else f"{host} does not answer" + (
-                        f". VPN {', '.join(bad)} is off or does not answer: press v in the sidebar" if bad else ""))
+            for host, (good, problem) in zip(names, pool.map(connect, names)):
+                print(f"{host}: " + ("connected" if good else f"failed: {problem}"))
         refresh_all()
+    elif cmd == "connect-popup" and args:
+        connect_popup(args[0])
     elif cmd == "vpn":
         vpn(args[0] if args else None)
+    elif cmd == "login":
+        login(" ".join(args) or None)
+    elif cmd == "login-check":
+        check_logins()
     elif cmd == "vpn-check":
         check_vpns()
     elif cmd == "builds":
